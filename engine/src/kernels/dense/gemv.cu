@@ -44,6 +44,7 @@
 // L2: the weight rows are read once per step, so their lines are filled evict-first (kernels/common/l2.cuh):
 // they stop evicting the activations, KV rings and the small kernels' evict-last constants.
 // Ported from engine/csrc/dense/gemv.cu (kernel bodies unchanged; torch launchers -> raw pointers).
+#include "kernels/common/fp8_compat.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/dense/cluster.cuh"
 #include "kernels/dense/dense.cuh"
@@ -220,7 +221,7 @@ __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
   asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(static_cast<unsigned short>(u)));
 #else  // quill (sm_89): E4M3 -> f16x2 (one cvt), then exact f16 -> bf16
-  const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(u & 0xffffu), __NV_E4M3);
+  const __half2_raw h = quill_fp8::cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(u & 0xffffu), __NV_E4M3);
   const float2 f = __half22float2(__half2(h));
   const __nv_bfloat162 b = __floats2bfloat162_rn(f.x, f.y);
   r = *reinterpret_cast<const uint32_t*>(&b);

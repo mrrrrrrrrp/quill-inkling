@@ -106,7 +106,7 @@ struct PrepArgs {
   int M;
   int full;
   int q4;
-  long long cap;
+  std::int64_t cap;
   const float* q_scale;
   const float* r_scale;
   const float* rel_proj;
@@ -114,7 +114,7 @@ struct PrepArgs {
   const float* v_conv;
   float* conv_k;
   float* conv_v;
-  const long long* pos;
+  const std::int64_t* pos;
   char* ws;
   int q8;
 };
@@ -264,21 +264,21 @@ __global__ void __launch_bounds__(256) attn89_prep(const PrepArgs a) {
 struct SplitArgs {
   const void* k_cache;
   const void* v_cache;
-  const long long* kpos;
-  const long long* pos;
-  long long cap;
+  const std::int64_t* kpos;
+  const std::int64_t* pos;
+  std::int64_t cap;
   int full;
   int q4;
   int M;
   char* ws;
-  long long q4_stride;
+  std::int64_t q4_stride;
   int q8;
 };
 
 // 8 dims (lane c of a half warp) of one cached key or value row as floats
 template <int Q4>  // quill: 0 BF16, 1 IQ4_NL q4, 2 int8 (q8)
-__device__ __forceinline__ void load8(const void* cache, long long row, int g, int c, const float* lut, float (&f)[8],
-                                      long long stride = Q4ROW) {
+__device__ __forceinline__ void load8(const void* cache, std::int64_t row, int g, int c, const float* lut, float (&f)[8],
+                                      std::int64_t stride = Q4ROW) {
   if constexpr (Q4 == 2) {
     const uint8_t* r = static_cast<const uint8_t*>(cache) + size_t(row) * size_t(stride);
     const uint2 q = __ldcs(reinterpret_cast<const uint2*>(r + g * 128 + c * 8));
@@ -1306,14 +1306,14 @@ __global__ void __launch_bounds__(128) attn89_slide_mma(const SplitArgs a) {  //
 }
 
 struct CombineArgs {
-  long long q4_stride;
+  std::int64_t q4_stride;
   const float* proj;
   int R;
   void* k_cache;
   void* v_cache;
-  long long* kpos;
-  const long long* pos;
-  long long cap;
+  std::int64_t* kpos;
+  const std::int64_t* pos;
+  std::int64_t cap;
   int full;
   int q4;
   int M;

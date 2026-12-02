@@ -3,6 +3,7 @@
 // src/kernels/common/mma.cuh and memory.cuh), BF16/FP16/FP8 packing, swizzled shared-memory tiles.
 #pragma once
 
+#include "kernels/common/fp8_compat.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -80,13 +81,13 @@ __device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {
 
 // 2 E4M3 codes (low byte first) -> 2 floats (exact via FP16).
 __device__ __forceinline__ float2 e4m3x2_to_float2(uint16_t u) {
-  __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(u), __NV_E4M3);
+  __half2_raw h = quill_fp8::cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(u), __NV_E4M3);
   return __half22float2(*reinterpret_cast<__half2*>(&h));
 }
 
 // 2 E4M3 codes -> packed FP16 pair (exact).
 __device__ __forceinline__ uint32_t e4m3x2_to_half2(uint16_t u) {
-  __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(u), __NV_E4M3);
+  __half2_raw h = quill_fp8::cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(u), __NV_E4M3);
   return uint32_t(h.x) | (uint32_t(h.y) << 16);
 }
 
