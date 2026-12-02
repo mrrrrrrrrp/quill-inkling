@@ -30,6 +30,12 @@ if(MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
+if(NOT MSVC)
+  # Linux/GCC: the CPU tier uses AVX2 + FMA intrinsics (MSVC: /arch:AVX2 above)
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mavx2> $<$<COMPILE_LANGUAGE:C,CXX>:-mfma> $<$<COMPILE_LANGUAGE:C,CXX>:-mf16c>
+                      $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-mavx2> $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-mfma> $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-mf16c>)
+endif()
+
 option(INGINE_BUILD_TESTS "Build ingine tests" OFF)
 option(INGINE_BUILD_APPS "Build the ingine executables (serve, bench, validate)" ON)
 

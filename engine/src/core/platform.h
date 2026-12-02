@@ -104,6 +104,7 @@ inline void* page_alloc(std::size_t bytes) {
 inline void page_free(void* p, std::size_t bytes) {
     if (p) ::munmap(p, bytes);
 }
+inline bool set_gpu_scheduling_priority(int) { return false; }  // Windows only (D3DKMT)
 #endif
 
 }  // namespace ingine::platform
