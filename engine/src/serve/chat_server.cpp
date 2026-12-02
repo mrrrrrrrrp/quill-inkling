@@ -169,6 +169,7 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
         images.enabled = images.enabled && generator.supports_images();
         return images;
       }()),
+      default_effort_(options.reasoning_effort),
       created_(std::time(nullptr)),
       ui_file_(options.ui_file),
       vram_used_mib_(options.vram_used_mib),
@@ -222,6 +223,17 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
            {"max_model_len", max_model_len_}};
     if (vram_used_mib_) h["vram_used_mib"] = vram_used_mib_();
     send_json(res, 200, h);
+  } else if (path == "/props") {  // llama.cpp-style, for chat front-ends that poll it
+    const engine::SchedulerStats st = scheduler_.stats();
+    Json params{{"temperature", sampling_defaults_.temperature}, {"top_p", sampling_defaults_.top_p},
+                {"top_k", sampling_defaults_.top_k}, {"n_predict", -1}};
+    send_json(res, 200, Json{{"default_generation_settings", {{"n_ctx", max_model_len_}, {"params", params}}},
+                             {"total_slots", 1}, {"model_alias", model_id_}, {"model_path", model_id_},
+                             {"modalities", {{"vision", image_options_.enabled}}}, {"models_autoload", false},
+                             {"is_sleeping", false}, {"build_info", "quill"}, {"busy", st.running}});
+  } else if (path == "/slots") {
+    const engine::SchedulerStats st = scheduler_.stats();
+    send_json(res, 200, Json::array({Json{{"id", 0}, {"n_ctx", max_model_len_}, {"is_processing", bool(st.running)}}}));
   } else if (path == "/v1/models") {
     send_json(res, 200, Json{{"object", "list"}, {"data", Json::array({model_card()})}});
   } else if (path == "/v1/models/" + model_id_) {
@@ -252,6 +264,10 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
       return;
     }
     if (!body.is_object()) throw BadRequest("request body must be a JSON object");
+    if (!default_effort_.empty() && !body.contains("reasoning_effort")) {
+      const auto kw = body.find("chat_template_kwargs");
+      if (kw == body.end() || !kw->is_object() || !kw->contains("reasoning_effort")) body["reasoning_effort"] = default_effort_;
+    }
     request = parse_request(body, fmt_, max_model_len_, sampling_defaults_, image_options_);
   } catch (const BadRequest& e) {
     send_error(res, e.status, e.what(), e.param);
