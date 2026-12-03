@@ -45,15 +45,19 @@
 
 #include "kernels/common/l2.cuh"
 #include "kernels/common/fp8_compat.cuh"
+#include "kernels/moe/xq.cuh"
 
 #include "core/device.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace ingine::kernels::moe {
 namespace {
@@ -234,19 +238,30 @@ __device__ __forceinline__ void mma_bf16(float (&d)[4], uint32_t a0, uint32_t a1
 // One warp step: chunk c of rows g and g+8 of a 16-row tile, plus the lane's B column (token g) for the
 // same 32 columns (zero if the token does not use this expert).
 template <int FMT>
+using ChunkOf = std::conditional_t<FMT == 0, Chunk<0>, std::conditional_t<FMT == 1, Chunk<1>, xq::XChunk>>;
+
+template <int FMT>
 struct Frag {
-    Chunk<FMT> r0, r1;
+    ChunkOf<FMT> r0, r1;
     uint32_t x[16];
     float factor;
 };
 
-// Weights: `codes`/`scales` point at row g of the tile (row g+8 is 8 rows further).
-template <int FMT, int K>
-__device__ __forceinline__ void load_w(Frag<FMT>& f, const uint8_t* codes, const uint8_t* scales, int c,
+// Weights: chunk c of rows rin and rin + 8 of the expert matrix [R, K] at `mat` (codes; NVFP4 / MXFP8 block scales
+// at `smat`; the ggml types keep theirs in the planes).
+template <int FMT, int K, int R>
+__device__ __forceinline__ void load_w(Frag<FMT>& f, const uint8_t* mat, const uint8_t* smat, size_t rin, int c,
                                        float factor, std::uint64_t pol) {
-    constexpr int CB = Layout<FMT>::code_bytes(K), SB = Layout<FMT>::scale_bytes(K);
-    f.r0 = load_chunk<FMT>(codes, scales, c, pol);
-    f.r1 = load_chunk<FMT>(codes + 8 * CB, scales + 8 * SB, c, pol);
+    if constexpr (FMT >= 2) {
+        f.r0 = xq::xload<XType(FMT), R, K>(mat, rin, c, pol);
+        f.r1 = xq::xload<XType(FMT), R, K>(mat, rin + 8, c, pol);
+    } else {
+        constexpr int CB = Layout<FMT>::code_bytes(K), SB = Layout<FMT>::scale_bytes(K);
+        const uint8_t* codes = mat + rin * CB;
+        const uint8_t* scales = smat + rin * SB;
+        f.r0 = load_chunk<FMT>(codes, scales, c, pol);
+        f.r1 = load_chunk<FMT>(codes + 8 * CB, scales + 8 * SB, c, pol);
+    }
     f.factor = factor;
 }
 
@@ -276,10 +291,16 @@ __device__ __forceinline__ void pdl_trigger() {}
 #endif
 
 template <int FMT>
-__device__ __forceinline__ void mma_frag(const Frag<FMT>& f, float (&d)[4]) {
+__device__ __forceinline__ void mma_frag(const Frag<FMT>& f, float (&d)[4], const void* grid = nullptr) {
     uint32_t a[16], b[16];
-    decode(f.r0, f.factor, a);
-    decode(f.r1, f.factor, b);
+    if constexpr (FMT >= 2) {
+        if (!grid) grid = xq::grid_global<XType(FMT)>();
+        xq::xdecode<XType(FMT)>(f.r0, a, grid);
+        xq::xdecode<XType(FMT)>(f.r1, b, grid);
+    } else {
+        decode(f.r0, f.factor, a);
+        decode(f.r1, f.factor, b);
+    }
 #pragma unroll
     for (int i = 0; i < 8; ++i) mma_bf16(d, a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], f.x[2 * i], f.x[2 * i + 1]);
 }
@@ -296,20 +317,27 @@ __device__ __forceinline__ float bf16_round(float v) { return __bfloat162float(_
 
 // --------------------------------------------------------------------------------------- moe_up
 
+// quill GSQ-RCO: W13 tiles per moe_up block. A block that loads one tile, reduces it and exits leaves the memory
+// system idle during its compute and reduction phase; with the small ggml experts that fixed cost dominates. Blocks
+// of the ggml formats walk several tiles, the next tile's weights loading under the current tile's work (the
+// activation fragments are loaded once). QUILL_UP_TPB (1, 2, 3, 4, 6) overrides.
 template <int FMT>
 __global__ void __launch_bounds__(UP_WARPS * 32)
 moe_up_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict__ idx, const uint8_t* __restrict__ w,
               const uint8_t* __restrict__ ws, const float* __restrict__ wfactor, int M,
-              __nv_bfloat16* __restrict__ out, const int* __restrict__ slot_map, long long slot_stride,
-              HostAssist ha) {
+              __nv_bfloat16* __restrict__ out, const int* __restrict__ slot_map,
+              const unsigned long long* __restrict__ slot_ptr, long long off_s, HostAssist ha) {
     constexpr int K = H, R = 2 * I;
-    constexpr int CB = Layout<FMT>::code_bytes(K), SB = Layout<FMT>::scale_bytes(K);
+    constexpr size_t MB = matrix_bytes(XType(FMT), R, K), SBM = scale_bytes(XType(FMT), R, K);
     __shared__ float red[UP_WARPS][32][4];
     __shared__ float tile_out[TILE][MAXM + 1];
+    constexpr int GRID_BYTES = FMT >= 2 ? xq::grid_bytes<XType(FMT)>() : 0;
+    __shared__ __align__(16) unsigned char grid_smem[GRID_BYTES > 0 ? GRID_BYTES : 16];  // quill: codebook copy
 
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;
-    const int tile = blockIdx.x, slot = blockIdx.y;
+    const int tpb = (2 * I / TILE) / gridDim.x;  // tiles of this block: tile0 .. tile0 + tpb - 1
+    const int tile0 = blockIdx.x * tpb, slot = blockIdx.y;
     const int nslots = M * TOPK;
     pdl_wait();     // x and idx come from earlier kernels
     pdl_trigger();  // moe_down may launch once every block got here (it waits for us before reading act)
@@ -321,47 +349,64 @@ moe_up_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict__ idx, 
     const int es = slot_map ? slot_map[e] : e;  // quill: pool slot of the expert, -1 = CPU tier
     const bool host = es < 0 && ha.flags && ha.flags[e];  // quill: GPU assist from host memory
     if (es < 0 && !host) return;
+    if constexpr (GRID_BYTES > 0) {  // block-uniform from here: every thread reaches the barrier
+        xq::load_grid<XType(FMT)>(grid_smem, threadIdx.x, blockDim.x);
+        __syncthreads();
+    }
 
-    const size_t rin = size_t(tile) * TILE + g;  // row inside the expert
-    const size_t row = static_cast<size_t>(es) * R + rin;
     const bool on = g < M && ((mask >> (8 * g)) & 0xffu);
     Frag<FMT> f;
-    // quill: slots of a shared region are slot_stride bytes apart (codes and scales inside each slot)
-    const uint8_t* wp = host ? ha.w + (size_t(e) * R + rin) * CB : slot_stride ? w + size_t(es) * slot_stride + rin * CB : w + row * CB;
-    const uint8_t* sp = host ? ha.s + (size_t(e) * R + rin) * SB : slot_stride ? ws + size_t(es) * slot_stride + rin * SB : ws + row * SB;
+    // quill: an expert's matrix in host memory (GPU assist), in a slot record (slot_ptr) or in per-array pools
+    const uint8_t* mat;
+    const uint8_t* smat;
+    if (host) {
+        mat = ha.w + size_t(e) * MB, smat = ha.s + size_t(e) * SBM;
+    } else if (slot_ptr) {
+        const uint8_t* rec = reinterpret_cast<const uint8_t*>(slot_ptr[es]);
+        mat = rec, smat = rec + off_s;
+    } else {
+        mat = w + size_t(es) * MB, smat = ws + size_t(es) * SBM;
+    }
     const float fac = FMT != 0 ? 1.f : host ? ha.fac[2 * e] : wfactor[es];
-    load_w<FMT, K>(f, wp, sp, 4 * warp + t, fac, l2::policy<WEIGHT_L2>());
+    const std::uint64_t wpol = l2::policy<WEIGHT_L2>();
+    load_w<FMT, K, R>(f, mat, smat, size_t(tile0) * TILE + g, 4 * warp + t, fac, wpol);
     load_x(f, on ? x + static_cast<size_t>(g) * K : nullptr, 4 * warp + t);
-    float d[4] = {0.f, 0.f, 0.f, 0.f};
-    mma_frag(f, d);
+#pragma unroll 1
+    for (int ti = 0; ti < tpb; ++ti) {
+        const int tile = tile0 + ti;
+        Frag<FMT> cur = f;
+        if (ti + 1 < tpb) load_w<FMT, K, R>(f, mat, smat, size_t(tile + 1) * TILE + g, 4 * warp + t, fac, wpol);  // next tile
+        float d[4] = {0.f, 0.f, 0.f, 0.f};
+        mma_frag(cur, d, GRID_BYTES > 0 ? static_cast<const void*>(grid_smem) : nullptr);
 
 #pragma unroll
-    for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
-    __syncthreads();
-    if (threadIdx.x < 32) {
-        float s[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            float s[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-        for (int ww = 0; ww < UP_WARPS; ++ww)
+            for (int ww = 0; ww < UP_WARPS; ++ww)
 #pragma unroll
-            for (int v = 0; v < 4; ++v) s[v] += red[ww][lane][v];
-        tile_out[g][2 * t] = s[0];
-        tile_out[g][2 * t + 1] = s[1];
-        tile_out[g + 8][2 * t] = s[2];
-        tile_out[g + 8][2 * t + 1] = s[3];
-    }
-    __syncthreads();
-    if (threadIdx.x < TILE / 2 * MAXM) {
-        const int p = threadIdx.x & 7, n = threadIdx.x >> 3;  // gate/up pair p, token n
-        uint32_t kmask = n < M ? uint32_t(mask >> (8 * n)) & 0xffu : 0u;
-        if (kmask) {
-            const float gate = bf16_round(tile_out[2 * p][n]);
-            const float up = bf16_round(tile_out[2 * p + 1][n]);
-            const float a = tanhf(gate / 4.f) * 4.f * (1.f / (1.f + expf(-gate))) * (tanhf(up / 25.f) * 25.f);
-            const __nv_bfloat16 ab = __float2bfloat16_rn(a);
-            while (kmask) {
-                const int k = __ffs(kmask) - 1;
-                kmask &= kmask - 1;
-                out[(static_cast<size_t>(n) * TOPK + k) * I + tile * (TILE / 2) + p] = ab;
+                for (int v = 0; v < 4; ++v) s[v] += red[ww][lane][v];
+            tile_out[g][2 * t] = s[0];
+            tile_out[g][2 * t + 1] = s[1];
+            tile_out[g + 8][2 * t] = s[2];
+            tile_out[g + 8][2 * t + 1] = s[3];
+        }
+        __syncthreads();
+        if (threadIdx.x < TILE / 2 * MAXM) {
+            const int p = threadIdx.x & 7, n = threadIdx.x >> 3;  // gate/up pair p, token n
+            uint32_t kmask = n < M ? uint32_t(mask >> (8 * n)) & 0xffu : 0u;
+            if (kmask) {
+                const float gate = bf16_round(tile_out[2 * p][n]);
+                const float up = bf16_round(tile_out[2 * p + 1][n]);
+                const float a = tanhf(gate / 4.f) * 4.f * (1.f / (1.f + expf(-gate))) * (tanhf(up / 25.f) * 25.f);
+                const __nv_bfloat16 ab = __float2bfloat16_rn(a);
+                while (kmask) {
+                    const int k = __ffs(kmask) - 1;
+                    kmask &= kmask - 1;
+                    out[(static_cast<size_t>(n) * TOPK + k) * I + tile * (TILE / 2) + p] = ab;
+                }
             }
         }
     }
@@ -375,12 +420,13 @@ moe_down_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ i
                 const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws, const float* __restrict__ wfactor,
                 int M, const float* __restrict__ conv_w, float* __restrict__ conv_state, float* __restrict__ out,
                 float* __restrict__ conv_hist, const int* __restrict__ slot_map, float* __restrict__ yout,
-                long long slot_stride, HostAssist ha) {
+                const unsigned long long* __restrict__ slot_ptr, long long off_w, long long off_s, HostAssist ha) {
     constexpr int K = I, R = H;
     constexpr int HOSTBIT = 1 << 30;  // quill: uexp entries of GPU-assisted experts (expert index | HOSTBIT)
-    constexpr int CB = Layout<FMT>::code_bytes(K), SB = Layout<FMT>::scale_bytes(K);
-    __shared__ float part[DOWN_WARPS][32][4];        // per-warp partial dots of the current round
-    __shared__ float ybuf[TOPK * MAXM][TILE][MAXM];  // BF16-rounded expert outputs [unique expert][row][token]
+    constexpr size_t MB = matrix_bytes(XType(FMT), R, K), SBM = scale_bytes(XType(FMT), R, K);
+    // quill: double-buffered partials (one barrier per round) and bf16 outputs (exact: already bf16-rounded)
+    __shared__ float part[2][DOWN_WARPS][32][4];     // per-warp partial dots of the current round
+    __shared__ __nv_bfloat16 ybuf[TOPK * MAXM][TILE][MAXM];  // BF16 expert outputs [unique expert][row][token]
     __shared__ int uexp[TOPK * MAXM];                // unique experts in first-slot order
     __shared__ unsigned long long umask[TOPK * MAXM];  // slots selecting each unique expert
     __shared__ uint8_t slot_u[TOPK * MAXM];          // slot -> unique expert index
@@ -432,26 +478,46 @@ moe_down_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ i
         const bool host = ue & HOSTBIT;
         const int e = ue & (HOSTBIT - 1);
         const size_t rin = size_t(tile) * TILE + g;
-        const size_t row = static_cast<size_t>(e) * R + rin;
-        const uint8_t* wp = host ? ha.w + row * CB : slot_stride ? w + size_t(e) * slot_stride + rin * CB : w + row * CB;
-        const uint8_t* sp = host ? ha.s + row * SB : slot_stride ? ws + size_t(e) * slot_stride + rin * SB : ws + row * SB;
-        load_w<FMT, K>(f, wp, sp, c, FMT != 0 ? 1.f : host ? ha.fac[2 * e + 1] : wfactor[e], wpol);
+        const uint8_t* mat;
+        const uint8_t* smat;
+        if (host) {
+            mat = ha.w + size_t(e) * MB, smat = ha.s + size_t(e) * SBM;
+        } else if (slot_ptr) {
+            const uint8_t* rec = reinterpret_cast<const uint8_t*>(slot_ptr[e]);
+            mat = rec + off_w, smat = rec + off_s;
+        } else {
+            mat = w + size_t(e) * MB, smat = ws + size_t(e) * SBM;
+        }
+        load_w<FMT, K, R>(f, mat, smat, rin, c, FMT != 0 ? 1.f : host ? ha.fac[2 * e + 1] : wfactor[e], wpol);
     };
 
     // The first round's weights do not depend on moe_up: fetch them before waiting for it (PDL).
-    Frag<FMT> nxt;
-    if (p < U) load(p, nxt);
+    // quill: gridDim.y blocks share a tile's experts (rounds split, y, y + gridDim.y, ...); only with per-slot outputs
+    const int split = blockIdx.y, nsplit = gridDim.y, step = DOWN_PAR * nsplit;
+    // quill GSQ-RCO: the ggml formats keep two rounds of weights in flight (latency-bound at one block per SM)
+    constexpr bool DEEP = false;  // two rounds ahead for the ggml formats: measured neutral (108 vs 110 us at M=4, worse at M=1)
+    Frag<FMT> nxt, nxt2;
+    if (split * DOWN_PAR + p < U) load(split * DOWN_PAR + p, nxt);
+    if (DEEP && split * DOWN_PAR + p + step < U) load(split * DOWN_PAR + p + step, nxt2);
     pdl_wait();
-    if (p < U) load_x(nxt, xrow(p), c);
+    if (split * DOWN_PAR + p < U) load_x(nxt, xrow(split * DOWN_PAR + p), c);
 #pragma unroll 1
-    for (int base = 0; base < U; base += DOWN_PAR) {
+    for (int base = split * DOWN_PAR; base < U; base += step) {
         const Frag<FMT> cur = nxt;
         const int u = base + p;
-        if (u + DOWN_PAR < U) load(u + DOWN_PAR, nxt), load_x(nxt, xrow(u + DOWN_PAR), c);  // next round
+        if constexpr (DEEP) {
+            nxt = nxt2;
+            if (u + step < U) load_x(nxt, xrow(u + step), c);
+            if (u + 2 * step < U) load(u + 2 * step, nxt2);  // the round after next
+        } else {
+            if (u + step < U) load(u + step, nxt), load_x(nxt, xrow(u + step), c);  // next round
+        }
         float d[4] = {0.f, 0.f, 0.f, 0.f};
         if (u < U) mma_frag(cur, d);
+        const int pb = (base / step) & 1;  // this round's partial buffer: the next round writes the other one, the
+                                           // one after that this one again, only past the next round's barrier
 #pragma unroll
-        for (int v = 0; v < 4; ++v) part[warp][lane][v] = d[v];
+        for (int v = 0; v < 4; ++v) part[pb][warp][lane][v] = d[v];
         __syncthreads();
         if (threadIdx.x < DOWN_PAR * 32 && base + (threadIdx.x >> 5) < U) {
             const int pp = threadIdx.x >> 5;
@@ -459,22 +525,22 @@ moe_down_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ i
 #pragma unroll
             for (int j = 0; j < DOWN_GROUPS; ++j)
 #pragma unroll
-                for (int v = 0; v < 4; ++v) s[v] += part[pp * DOWN_GROUPS + j][lane][v];
-            float(&y)[TILE][MAXM] = ybuf[base + pp];
-            y[g][2 * t] = bf16_round(s[0]);
-            y[g][2 * t + 1] = bf16_round(s[1]);
-            y[g + 8][2 * t] = bf16_round(s[2]);
-            y[g + 8][2 * t + 1] = bf16_round(s[3]);
+                for (int v = 0; v < 4; ++v) s[v] += part[pb][pp * DOWN_GROUPS + j][lane][v];
+            __nv_bfloat16(&y)[TILE][MAXM] = ybuf[base + pp];
+            y[g][2 * t] = __float2bfloat16_rn(s[0]);
+            y[g][2 * t + 1] = __float2bfloat16_rn(s[1]);
+            y[g + 8][2 * t] = __float2bfloat16_rn(s[2]);
+            y[g + 8][2 * t + 1] = __float2bfloat16_rn(s[3]);
         }
-        __syncthreads();
     }
+    __syncthreads();  // the last round's outputs
     pdl_trigger();  // only the short epilogue remains; dependents still wait for our completion
 
     if (yout) {  // quill: per-slot outputs of the resident experts; moe_join / moe_combine finish the sum
         for (int i = threadIdx.x; i < TILE * M * TOPK; i += blockDim.x) {
             const int r = i % TILE, sl = i / TILE, n = sl / TOPK;
             const int uu = slot_u[sl];
-            if (uu != 255) yout[size_t(sl) * H + tile * TILE + r] = ybuf[uu][r][n];
+            if (uu != 255 && (uu / DOWN_PAR) % nsplit == split) yout[size_t(sl) * H + tile * TILE + r] = __bfloat162float(ybuf[uu][r][n]);
         }
         return;
     }
@@ -484,7 +550,7 @@ moe_down_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ i
 #pragma unroll
         for (int k = 0; k < TOPK; ++k) {
             const int sl = n * TOPK + k;
-            s = __fadd_rn(s, __fmul_rn(ld_dep(wts + sl), ybuf[slot_u[sl]][r][n]));
+            s = __fadd_rn(s, __fmul_rn(ld_dep(wts + sl), __bfloat162float(ybuf[slot_u[sl]][r][n])));
         }
         sbuf[n][r] = bf16_round(s);
     }
@@ -520,8 +586,66 @@ moe_down_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ i
     }
 }
 
+#include "kernels/moe/moe_q8.cuh"  // quill GSQ-RCO: int8 tensor-core kernels of the ggml experts
+
 void require(bool ok, const char* what) {
     if (!ok) throw std::invalid_argument(std::string("moe: ") + what);
+}
+
+// moe_up blocks per row of the grid (tiles per block: up_tpb)
+int up_tpb(Format f) {
+    static const int env = [] {
+        const char* e = std::getenv("QUILL_UP_TPB");
+        const int v = e ? std::atoi(e) : 0;
+        return (v == 1 || v == 2 || v == 3 || v == 4 || v == 6) ? v : 0;
+    }();
+    return is_ggml(f) ? (env ? env : 4) : 1;
+}
+
+// quill GSQ-RCO: moe_down blocks per tile in the hybrid path (per-slot outputs): QUILL_DOWN_SPLIT=n splits a tile's
+// rounds over n blocks. Off by default (measured slower end to end).
+int down_splits(Format f, int M) {
+    static const int env = [] {
+        const char* e = std::getenv("QUILL_DOWN_SPLIT");
+        return e ? std::max(1, std::min(8, std::atoi(e))) : 0;
+    }();
+    if (!is_ggml(f)) return 1;
+    const int want = env ? env : 1;  // replay: 4 splits 131.3 vs 141.5 tok/s unsplit (more blocks, same bytes)
+    return std::max(1, std::min(want, (M * TOPK + DOWN_PAR - 1) / DOWN_PAR));
+}
+
+// one instantiation per encoding
+using UpKernel = decltype(&moe_up_kernel<0>);
+using DownKernel = decltype(&moe_down_kernel<0>);
+UpKernel up_kernel(Format f) {
+    switch (f) {
+        case Format::NVFP4: return moe_up_kernel<0>;
+        case Format::MXFP8: return moe_up_kernel<1>;
+        case Format::IQ1_S: return moe_up_kernel<int(Format::IQ1_S)>;
+        case Format::IQ2_XXS: return moe_up_kernel<int(Format::IQ2_XXS)>;
+        case Format::IQ2_XS: return moe_up_kernel<int(Format::IQ2_XS)>;
+        case Format::IQ2_S: return moe_up_kernel<int(Format::IQ2_S)>;
+        case Format::IQ3_XXS: return moe_up_kernel<int(Format::IQ3_XXS)>;
+        case Format::IQ3_S: return moe_up_kernel<int(Format::IQ3_S)>;
+        case Format::IQ4_NL: return moe_up_kernel<int(Format::IQ4_NL)>;
+        case Format::Q2_0: return moe_up_kernel<int(Format::Q2_0)>;
+    }
+    throw std::invalid_argument("moe: unknown w13 encoding");
+}
+DownKernel down_kernel(Format f) {
+    switch (f) {
+        case Format::NVFP4: return moe_down_kernel<0>;
+        case Format::MXFP8: return moe_down_kernel<1>;
+        case Format::IQ1_S: return moe_down_kernel<int(Format::IQ1_S)>;
+        case Format::IQ2_XXS: return moe_down_kernel<int(Format::IQ2_XXS)>;
+        case Format::IQ2_XS: return moe_down_kernel<int(Format::IQ2_XS)>;
+        case Format::IQ2_S: return moe_down_kernel<int(Format::IQ2_S)>;
+        case Format::IQ3_XXS: return moe_down_kernel<int(Format::IQ3_XXS)>;
+        case Format::IQ3_S: return moe_down_kernel<int(Format::IQ3_S)>;
+        case Format::IQ4_NL: return moe_down_kernel<int(Format::IQ4_NL)>;
+        case Format::Q2_0: return moe_down_kernel<int(Format::Q2_0)>;
+    }
+    throw std::invalid_argument("moe: unknown w2 encoding");
 }
 
 // Launch on `stream`; with pdl the kernel may start before its predecessor finishes
@@ -546,26 +670,29 @@ void launch(void (*kernel)(Params...), dim3 grid, int threads, bool pdl, cudaStr
 void moe_up(const __nv_bfloat16* x, int M, const int* idx, const void* w13, const void* w13_scale,
             const float* w13_factor, Format fmt, __nv_bfloat16* out, bool pdl, cudaStream_t stream) {
     require(M >= 1 && M <= MAXM, "M must be in 1..8");
-    require(x && idx && w13 && w13_scale && out, "moe_up: null argument");
-    require(fmt == Format::MXFP8 || w13_factor, "NVFP4 experts need a factor tensor");
+    require(x && idx && w13 && out && (is_ggml(fmt) || w13_scale), "moe_up: null argument");
+    require(fmt != Format::NVFP4 || w13_factor, "NVFP4 experts need a factor tensor");
+    require(!is_ggml(fmt) || H % planes(fmt).qb == 0, "moe_up: the ggml block size must divide H");
     const bool nv = fmt == Format::NVFP4;
-    const dim3 grid(2 * I / TILE, M * TOPK);
-    launch(nv ? moe_up_kernel<0> : moe_up_kernel<1>, grid, UP_WARPS * 32, pdl, stream, x, idx,
-           static_cast<const uint8_t*>(w13), static_cast<const uint8_t*>(w13_scale), nv ? w13_factor : nullptr, M,
-           out, static_cast<const int*>(nullptr), 0LL, HostAssist{});
+    const dim3 grid(2 * I / TILE / up_tpb(fmt), M * TOPK);
+    launch(up_kernel(fmt), grid, UP_WARPS * 32, pdl, stream, x, idx, static_cast<const uint8_t*>(w13),
+           static_cast<const uint8_t*>(w13_scale), nv ? w13_factor : nullptr, M, out, static_cast<const int*>(nullptr),
+           static_cast<const unsigned long long*>(nullptr), 0LL, HostAssist{});
 }
 
 void moe_down(const __nv_bfloat16* act, int M, const int* idx, const float* wts, const void* w2,
               const void* w2_scale, const float* w2_factor, Format fmt, const float* conv_w, float* conv_state,
               float* out, float* conv_hist, bool pdl, cudaStream_t stream) {
     require(M >= 1 && M <= MAXM, "M must be in 1..8");
-    require(act && idx && wts && w2 && w2_scale && conv_w && conv_state && out, "moe_down: null argument");
-    require(fmt == Format::MXFP8 || w2_factor, "NVFP4 experts need a factor tensor");
+    require(act && idx && wts && w2 && (is_ggml(fmt) || w2_scale) && conv_w && conv_state && out,
+            "moe_down: null argument");
+    require(fmt != Format::NVFP4 || w2_factor, "NVFP4 experts need a factor tensor");
+    require(!is_ggml(fmt) || I % planes(fmt).qb == 0, "moe_down: the ggml block size must divide I");
     const bool nv = fmt == Format::NVFP4;
-    launch(nv ? moe_down_kernel<0> : moe_down_kernel<1>, dim3(H / TILE), DOWN_WARPS * 32, pdl, stream, act, idx,
-           wts, static_cast<const uint8_t*>(w2), static_cast<const uint8_t*>(w2_scale), nv ? w2_factor : nullptr,
-           M, conv_w, conv_state, out, conv_hist, static_cast<const int*>(nullptr), static_cast<float*>(nullptr), 0LL,
-           HostAssist{});
+    launch(down_kernel(fmt), dim3(H / TILE), DOWN_WARPS * 32, pdl, stream, act, idx, wts,
+           static_cast<const uint8_t*>(w2), static_cast<const uint8_t*>(w2_scale), nv ? w2_factor : nullptr, M, conv_w,
+           conv_state, out, conv_hist, static_cast<const int*>(nullptr), static_cast<float*>(nullptr),
+           static_cast<const unsigned long long*>(nullptr), 0LL, 0LL, HostAssist{});
 }
 
 // ---------------------------------------------------------------------------------- quill: hybrid MoE
@@ -826,21 +953,64 @@ void join_debug(bool enable, bool report) {
     }
 }
 
+void quant_rows(const __nv_bfloat16* x, int rows, int K, std::int8_t* q, float* s, cudaStream_t stream) {
+    require(K % 32 == 0 && rows >= 0, "quant_rows: K must be a multiple of 32");
+    const int n = rows * (K / 32);
+    if (n > 0) quant_rows_kernel<<<(n + 255) / 256, 256, 0, stream>>>(x, rows, K, q, s);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_up_q8(const std::int8_t* xq, const float* xs, int M, const int* idx, const void* w13, Format fmt,
+               __nv_bfloat16* out, cudaStream_t stream) {
+    require(M >= 1 && M <= MAXM && is_ggml(fmt), "moe_up_q8: M in 1..8, ggml format");
+    launch(up_q8_kernel(fmt), dim3(2 * I / TILE, M * TOPK), UP_WARPS * 32, false, stream, xq, xs, idx,
+           static_cast<const uint8_t*>(w13), M, out, static_cast<const int*>(nullptr),
+           static_cast<const unsigned long long*>(nullptr));
+}
+
+void moe_down_q8(const std::int8_t* aq, const float* as, int M, const int* idx, const float* wts, const void* w2,
+                 Format fmt, const float* conv_w, float* conv_state, float* out, float* conv_hist, cudaStream_t stream) {
+    require(M >= 1 && M <= MAXM && is_ggml(fmt), "moe_down_q8: M in 1..8, ggml format");
+    launch(down_q8_kernel(fmt), dim3(H / TILE), DOWN_WARPS * 32, false, stream, aq, as, idx, wts,
+           static_cast<const uint8_t*>(w2), M, conv_w, conv_state, out, conv_hist, static_cast<const int*>(nullptr),
+           static_cast<float*>(nullptr), static_cast<const unsigned long long*>(nullptr), 0LL);
+}
+
 void hybrid_moe(const HybridArgs& a, cudaStream_t stream) {
     require(a.M >= 1 && a.M <= MAXM, "hybrid_moe: M must be in 1..8");
-    const bool nv = a.fmt == Format::NVFP4;
+    const bool nv = a.t13 == Format::NVFP4;
     const bool assist = nv && a.assist && a.ex.assist_share > 0.f;  // quill: GPU zero-copy assist
     HostAssist hu = a.host_up, hd = a.host_down;
     hu.flags = hd.flags = assist ? a.assist : nullptr;
     moe_dispatch_kernel<<<1, 256, 0, stream>>>(a.idx, a.slot_map, assist ? a.assist : nullptr, const_cast<float*>(a.wts),
                                                a.x, a.M, a.layer, a.ex, a.ctl, a.route_counts, a.visit, a.vtrace);
-    const dim3 grid(2 * I / TILE, a.M * TOPK);
-    launch(nv ? moe_up_kernel<0> : moe_up_kernel<1>, grid, UP_WARPS * 32, false, stream, a.x, a.idx,
-           static_cast<const uint8_t*>(a.w13), static_cast<const uint8_t*>(a.w13_scale), nv ? a.w13_factor : nullptr,
-           a.M, a.act, a.slot_map, a.slot_stride, hu);
-    launch(nv ? moe_down_kernel<0> : moe_down_kernel<1>, dim3(H / TILE), DOWN_WARPS * 32, false, stream, a.act,
-           a.idx, a.wts, static_cast<const uint8_t*>(a.w2), static_cast<const uint8_t*>(a.w2_scale),
-           nv ? a.w2_factor : nullptr, a.M, a.conv_w, a.conv_state, a.out, a.conv_hist, a.slot_map, a.y, a.slot_stride, hd);
+    const dim3 grid(2 * I / TILE, a.M * TOPK);  // q8 kernels: one tile per block
+    const dim3 grid_up(2 * I / TILE / up_tpb(a.t13), a.M * TOPK);
+    // quill GSQ-RCO: QUILL_XQ_Q8=1 runs the ggml experts on int8 tensor cores (activations quantised per 32 values);
+    // off by default: measured slower than the bf16-decode kernels (each quad loads one chunk's fields 4 times)
+    static const bool xq_q8 = std::getenv("QUILL_XQ_Q8") != nullptr;
+    const bool q8_up = is_ggml(a.t13) && a.xq && xq_q8, q8_down = is_ggml(a.t2) && a.aq && xq_q8;
+    if (q8_up) {
+        quant_rows_kernel<<<(a.M * (H / 32) + 255) / 256, 256, 0, stream>>>(a.x, a.M, H, a.xq, a.xs);
+        launch(up_q8_kernel(a.t13), grid, UP_WARPS * 32, false, stream, static_cast<const int8_t*>(a.xq),
+               static_cast<const float*>(a.xs), a.idx, static_cast<const uint8_t*>(a.w13), a.M, a.act, a.slot_map,
+               a.slot_ptr);
+    } else {
+        launch(up_kernel(a.t13), grid_up, UP_WARPS * 32, false, stream, a.x, a.idx, static_cast<const uint8_t*>(a.w13),
+               static_cast<const uint8_t*>(a.w13_scale), nv ? a.w13_factor : nullptr, a.M, a.act, a.slot_map, a.slot_ptr,
+               a.off13s, hu);
+    }
+    if (q8_down) {
+        quant_rows_kernel<<<(a.M * TOPK * (I / 32) + 255) / 256, 256, 0, stream>>>(a.act, a.M * TOPK, I, a.aq, a.as);
+        launch(down_q8_kernel(a.t2), dim3(H / TILE), DOWN_WARPS * 32, false, stream, static_cast<const int8_t*>(a.aq),
+               static_cast<const float*>(a.as), a.idx, a.wts, static_cast<const uint8_t*>(a.w2), a.M, a.conv_w,
+               a.conv_state, a.out, a.conv_hist, a.slot_map, a.y, a.slot_ptr, a.off2);
+    } else {
+        launch(down_kernel(a.t2), dim3(H / TILE, down_splits(a.t2, a.M)), DOWN_WARPS * 32, false, stream, a.act, a.idx, a.wts,
+               static_cast<const uint8_t*>(a.w2), static_cast<const uint8_t*>(a.w2_scale),
+               a.t2 == Format::NVFP4 ? a.w2_factor : nullptr, a.M, a.conv_w, a.conv_state, a.out, a.conv_hist,
+               a.slot_map, a.y, a.slot_ptr, a.off2, a.off2s, hd);
+    }
     if (a.pf.count > 0 && a.pf_stream && a.pf_event) {  // quill: fork the L2 prefetch beside the join
         CUDA_CHECK(cudaEventRecord(a.pf_event, stream));
         CUDA_CHECK(cudaStreamWaitEvent(a.pf_stream, a.pf_event, 0));

@@ -160,9 +160,13 @@ void moe_topk(const float* logits, const float* bias, int T, int* idx, float* wt
 void moe_route(const int* idx, int T, const MoeWork& w, cudaStream_t stream);
 
 struct MoeExperts {
-  int fmt = 0;  // 0 NVFP4, 1 MXFP8 (weights.py layouts)
-  const int* slot_map = nullptr;  // quill: [128] expert -> row block of the arrays below, -1 = skip
-  long long slot_stride = 0;      // quill: bytes between slots of a shared region (0: per-array layout)
+  int fmt = 0;  // w13 encoding (kernels/moe/xq.h XType: 0 NVFP4, 1 MXFP8, >= 2 planar ggml i-quants)
+  int fmt2 = 0; // w2 encoding
+  const int* slot_map = nullptr;  // quill: [128] expert -> slot (record) or row block of the arrays below, -1 = skip
+  // quill: slot records (ExpertStore): slot_ptr[slot] = record address, w13 at +0, the rest at these offsets;
+  // null: per-array pools (w13 etc. indexed by slot)
+  const unsigned long long* slot_ptr = nullptr;
+  long long off13s = 0, off2 = 0, off2s = 0;
   const void* w13 = nullptr;
   const void* w13_scale = nullptr;
   const float* w13_factor = nullptr;

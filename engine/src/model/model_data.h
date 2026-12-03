@@ -7,6 +7,7 @@
 // `rm(data, dtype, {a, b, c})` builds a view from a Python-order shape.
 #pragma once
 
+#include "kernels/moe/xq.h"
 #include "core/arena.h"
 #include "core/tensor.h"
 
@@ -190,7 +191,17 @@ struct Dense {
   int cols() const { return fp6() ? ncols : w.ne[0]; }
 };
 
-enum class ExpertFormat : int { NVFP4 = 0, MXFP8 = 1 };  // the moe kernels' `fmt`
+// A layer's routed-expert encoding: w13 and w2 x-types (kernels/moe/xq.h). Checkpoints use NVFP4 or MXFP8 for both;
+// quill GSQ-RCO GGUF layers pair two ggml i-quants (e.g. IQ3_S w13 with IQ4_NL w2).
+struct ExpertFormat {
+  kernels::moe::XType w13 = kernels::moe::XType::NVFP4, w2 = kernels::moe::XType::NVFP4;
+  static const ExpertFormat NVFP4, MXFP8;
+  constexpr bool operator==(const ExpertFormat&) const = default;
+  constexpr bool ggml() const { return kernels::moe::is_ggml(w13); }
+  constexpr int key() const { return int(w13) * kernels::moe::XTYPES + int(w2); }
+};
+inline constexpr ExpertFormat ExpertFormat::NVFP4{kernels::moe::XType::NVFP4, kernels::moe::XType::NVFP4};
+inline constexpr ExpertFormat ExpertFormat::MXFP8{kernels::moe::XType::MXFP8, kernels::moe::XType::MXFP8};
 
 // weights.Experts (checkpoint encoding; see weights.py docstring)
 struct Experts {
@@ -344,6 +355,7 @@ struct Buffers {
   Tensor wts;                       // fp32 [m, 8]
   Tensor act;                       // bf16 [m, 8, I]
   Tensor ymoe;                      // fp32 [m * 8, H] per-slot expert outputs (quill hybrid MoE)
+  Tensor xq, xs, aq, as;            // quill GSQ-RCO: int8 activations (i8 [m, H], fp32 [m, H / 32], i8 [m * 8, I], fp32 [m * 8, I / 32])
   Tensor xf;                        // bf16 [1, m, H]
   Tensor logits;                    // fp32 [m, UNPADDED_VOCAB]
   Tensor taps;                      // bf16 [m, 4, H]: partial block entering TAP_VISITS + final normed hidden

@@ -63,7 +63,7 @@ void Runtime::residency_init() {
   for (int l = 0; l < LAYERS; ++l)
     for (int e = 0; e < EXPERTS; ++e)
       if (es.host_slot(l, e) >= 0) res_->score[l * EXPERTS + e] = 1.0;
-  res_->busy.assign(std::size_t(std::max(es.pool(ExpertFormat::NVFP4).slots, es.pool(ExpertFormat::MXFP8).slots)), false);
+  res_->busy.assign(std::size_t(std::max(es.slots(), 1)), false);
 }
 
 void Runtime::residency_observe(const std::uint32_t* counts, double weight) {
@@ -80,7 +80,7 @@ void Runtime::residency_step(int max_swaps, bool sample_decode) {
   for (auto it = r.pending.begin(); it != r.pending.end();) {
     if (cudaEventQuery(it->done) == cudaSuccess) {
       es.set_slot(it->l, it->e, it->slot, stream_);
-      r.busy[it->slot] = false;
+      r.busy[std::size_t(it->slot)] = false;
       cudaEventDestroy(it->done);
       it = r.pending.erase(it);
     } else {
@@ -106,29 +106,33 @@ void Runtime::residency_step(int max_swaps, bool sample_decode) {
     (void)cudaGetLastError();
   }
   if (max_swaps <= 0) return;
-  // 3. plan: hottest non-resident vs coldest resident (per format pool)
-  for (int f = 0; f < 2; ++f) {
-    const ExpertPool& P = es.pool(ExpertFormat(f));
-    const int nres = P.resident_slots();
-    if (nres <= 0) continue;
+  // 3. plan: hottest non-resident vs coldest resident, per expert format (a slot holds its format's records; the
+  // staging slots, while lent to residents, take any format)
+  std::vector<int> keys;
+  for (int l = 0; l < LAYERS; ++l)
+    if (std::find(keys.begin(), keys.end(), es.formats()[l].key()) == keys.end()) keys.push_back(es.formats()[l].key());
+  const int nres = es.resident_slots();
+  if (nres <= 0) return;
+  const int first = es.first_usable(std::max(std::size_t(kv_front_ + 512) * state_.full_stride(), hole_hi_));
+  const int vend = (lent_end_ == es.slots() && lent_end_ > lent_first_) ? es.slots() : nres;  // + staging
+  for (const int key : keys) {
     std::vector<int> victims;  // slots, coldest first (shared region: only those above the KV front + 512 rows)
-    const int first = f == 0 ? es.first_usable(std::max(std::size_t(kv_front_ + 512) * state_.full_stride(), hole_hi_)) : 0;
-    const int vend = (f == 0 && lent_end_ == P.slots && lent_end_ > lent_first_) ? P.slots : nres;  // + staging
     for (int s = first; s < vend; ++s)
-      if (!r.busy[s]) victims.push_back(s);
+      if (!r.busy[std::size_t(s)] && (es.slot_key(s) == key || es.slot_key(s) < 0)) victims.push_back(s);
+    if (victims.empty()) continue;
     auto slot_score = [&](int s) {
-      const int o = es.slot_owner(ExpertFormat(f), s);
-      return o < 0 ? -1.0 : r.score[o];
+      const int o = es.slot_owner(s);
+      return o < 0 ? -1.0 : r.score[std::size_t(o)];
     };
     std::sort(victims.begin(), victims.end(), [&](int a, int b) { return slot_score(a) < slot_score(b); });
     std::vector<int> cands;  // layer * 128 + expert, hottest first
     for (int l = 0; l < LAYERS; ++l) {
-      if (int(es.formats()[l]) != f) continue;
+      if (es.formats()[l].key() != key) continue;
       for (int e = 0; e < EXPERTS; ++e)
         if (es.host_slot(l, e) < 0) cands.push_back(l * EXPERTS + e);
     }
     std::partial_sort(cands.begin(), cands.begin() + std::min<std::size_t>(cands.size(), std::size_t(max_swaps)), cands.end(),
-                      [&](int a, int b) { return r.score[a] > r.score[b]; });
+                      [&](int a, int b) { return r.score[std::size_t(a)] > r.score[std::size_t(b)]; });
     // candidates already being copied in are excluded
     auto in_flight = [&](int id) {
       for (const auto& p : r.pending)
@@ -142,9 +146,9 @@ void Runtime::residency_step(int max_swaps, bool sample_decode) {
       if (in_flight(id)) continue;
       const int slot = victims[vi];
       const double vs = slot_score(slot);
-      if (!(r.score[id] > vs * r.margin + r.floor)) break;
+      if (!(r.score[std::size_t(id)] > vs * r.margin + r.floor)) break;
       ++vi;
-      const int owner = es.slot_owner(ExpertFormat(f), slot);
+      const int owner = es.slot_owner(slot);
       if (owner >= 0) es.set_slot(owner / EXPERTS, owner % EXPERTS, -1, stream_);  // to the CPU tier from here on
       cudaEvent_t unmapped, copied;
       CUDA_CHECK(cudaEventCreateWithFlags(&unmapped, cudaEventDisableTiming));
@@ -154,7 +158,7 @@ void Runtime::residency_step(int max_swaps, bool sample_decode) {
       es.upload(id / EXPERTS, id % EXPERTS, slot, r.copy);
       CUDA_CHECK(cudaEventRecord(copied, r.copy));
       cudaEventDestroy(unmapped);
-      r.busy[slot] = true;
+      r.busy[std::size_t(slot)] = true;
       r.pending.push_back({id / EXPERTS, id % EXPERTS, slot, copied});
       ++done;
       ++r.swaps;
@@ -166,18 +170,22 @@ std::uint64_t Runtime::residency_swaps() const { return res_ ? res_->swaps : 0; 
 
 void* Runtime::lend_block(std::size_t bytes) {
   ExpertStore& es = *weights_.experts;
-  const ExpertPool& P = es.pool(ExpertFormat::NVFP4);
-  if (!state_.kv_shared || P.stride <= 0 || bytes == 0) return nullptr;
-  const int n = int((bytes + std::size_t(P.stride) - 1) / std::size_t(P.stride));
-  const int first = P.resident_slots() - n;
+  const int nres = es.resident_slots();
+  if (!state_.kv_shared || nres <= 0 || bytes == 0) return nullptr;
+  // the lowest slot from which the records up to the staging slots span `bytes`
+  const std::size_t stage_off = es.slot_offset(nres);
+  if (bytes > stage_off) return nullptr;
+  int first = nres - 1;
+  while (first >= 0 && stage_off - es.slot_offset(first) < bytes) --first;
+  if (first < 0) return nullptr;
   const std::size_t kv_max = std::size_t(options_.max_ctx + 512) * state_.full_stride();
-  if (first < 0 || es.first_usable(kv_max) > first) return nullptr;
+  if (es.first_usable(kv_max) > first) return nullptr;
   // quill: the staging slots above join the lent range: resident experts during decode, emptied with the scratch
   // for a prefill (its staging groups use them)
-  lent_first_ = first, lent_end_ = P.slots;
+  lent_first_ = first, lent_end_ = es.slots();
   spdlog::info("experts: prefill scratch {:.0f} MiB lent from expert slots [{}, {}) (resident during decode)",
                bytes / 1048576.0, lent_first_, lent_end_);
-  return P.base + std::size_t(first) * std::size_t(P.stride);
+  return es.slot_addr(first);
 }
 
 void Runtime::scratch_acquire() {
@@ -186,12 +194,12 @@ void Runtime::scratch_acquire() {
   ExpertStore& es = *weights_.experts;
   lent_owners_.clear();
   for (int s = lent_first_; s < lent_end_; ++s) {
-    const int o = es.slot_owner(ExpertFormat::NVFP4, s);
+    const int o = es.slot_owner(s);
     if (o >= 0) {
       es.set_slot(o / EXPERTS, o % EXPERTS, -1, stream_);  // stream-ordered: the prefill sends it to staging
       lent_owners_.push_back({o, s});
     }
-    if (res_) res_->busy[s] = true;  // no swap targets these slots while they hold the scratch
+    if (res_) res_->busy[std::size_t(s)] = true;  // no swap targets these slots while they hold the scratch
   }
   lent_acquired_ = true;
 }
@@ -206,7 +214,7 @@ void Runtime::scratch_release() {
     es.set_slot(l, e, s, stream_);
   }
   if (res_)
-    for (int s = lent_first_; s < lent_end_; ++s) res_->busy[s] = false;
+    for (int s = lent_first_; s < lent_end_; ++s) res_->busy[std::size_t(s)] = false;
   lent_owners_.clear();
   lent_acquired_ = false;
 }

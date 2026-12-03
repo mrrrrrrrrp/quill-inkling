@@ -61,8 +61,9 @@ struct GemmArgs {
   const uint8_t* codes = nullptr;   // NVFP4 / MXFP8 expert codes [128, N, ..]
   const uint8_t* scales = nullptr;  // block scales
   const float* factors = nullptr;   // NVFP4 per-expert factor
-  const int* slot_map = nullptr;    // quill: expert -> row block, -1 = skip
-  long long slot_stride = 0;        // quill: bytes between slots of a shared region (0: per-array layout)
+  const int* slot_map = nullptr;    // quill: expert -> row block / slot, -1 = skip
+  const unsigned long long* slot_ptr = nullptr;  // quill: slot records (null: per-array layout)
+  long long off_w = 0, off_s = 0;   // quill: codes / scales inside a record
   const uint16_t* a = nullptr;      // activations (bf16)
   MoeWork w;                        // tiles and pair lists
   uint16_t* out = nullptr;
@@ -118,10 +119,9 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
   const int e = g.slot_map ? g.slot_map[e0] : e0;  // quill: pool slot / staging slot
   if (e < 0) return;
   const int n0 = (blockIdx.x % NTILES_N) * TN;
-  const uint8_t* code_tile = g.slot_stride ? g.codes + int64_t(e) * g.slot_stride + int64_t(n0) * C::CODE_ROW
-                                            : g.codes + (int64_t(e) * NE + n0) * C::CODE_ROW;
-  const uint8_t* scale_tile = g.slot_stride ? g.scales + int64_t(e) * g.slot_stride + int64_t(n0) * C::SCALE_ROW
-                                             : g.scales + (int64_t(e) * NE + n0) * C::SCALE_ROW;
+  const uint8_t* rec = g.slot_ptr ? reinterpret_cast<const uint8_t*>(g.slot_ptr[e]) : nullptr;
+  const uint8_t* code_tile = rec ? rec + g.off_w + int64_t(n0) * C::CODE_ROW : g.codes + (int64_t(e) * NE + n0) * C::CODE_ROW;
+  const uint8_t* scale_tile = rec ? rec + g.off_s + int64_t(n0) * C::SCALE_ROW : g.scales + (int64_t(e) * NE + n0) * C::SCALE_ROW;
   if (tid < 16) lut[tid] = kE2M1[tid];
 
   // activation rows of this thread's cp.async chunks: rows tid / 8 + 32 i, chunk tid % 8
@@ -300,10 +300,12 @@ void launch_rows(const GemmArgs& g, int tm, int grid_per_row_tile, int row_tiles
 }
 
 GemmArgs expert_args(const void* codes, const void* scales, const float* factors, const __nv_bfloat16* a,
-                     const MoeWork& w, __nv_bfloat16* out, const int* slot_map, long long slot_stride) {
+                     const MoeWork& w, __nv_bfloat16* out, const int* slot_map, const unsigned long long* slot_ptr,
+                     long long off_w, long long off_s) {
   GemmArgs g;
   g.slot_map = slot_map;
-  g.slot_stride = slot_stride;
+  g.slot_ptr = slot_ptr;
+  g.off_w = off_w, g.off_s = off_s;
   g.codes = static_cast<const uint8_t*>(codes);
   g.scales = static_cast<const uint8_t*>(scales);
   g.factors = factors;
@@ -315,16 +317,30 @@ GemmArgs expert_args(const void* codes, const void* scales, const float* factors
 
 }  // namespace
 
+// wgemm_xq.cu
+void moe_gate_up_xq(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWork& w, __nv_bfloat16* act,
+                    cudaStream_t stream);
+void moe_down_xq(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w, __nv_bfloat16* down,
+                 cudaStream_t stream);
+
 void moe_gate_up(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWork& w, __nv_bfloat16* act,
                  cudaStream_t stream) {
-  const GemmArgs g = expert_args(e.w13, e.w13_scale, e.w13_factor, x, w, act, e.slot_map, e.slot_stride);
+  if (e.fmt >= 2) {  // quill GSQ-RCO: planar ggml experts (wgemm_xq.cu)
+    moe_gate_up_xq(e, x, T, w, act, stream);
+    return;
+  }
+  const GemmArgs g = expert_args(e.w13, e.w13_scale, e.w13_factor, x, w, act, e.slot_map, e.slot_ptr, 0, e.off13s);
   if (e.fmt == 0) launch_rows<FMT_NVFP4, Mode::Up, kHidden>(g, moe_tile_rows(T), 2 * kInter / TN, moe_max_tiles(T), stream);
   else launch_rows<FMT_MXFP8, Mode::Up, kHidden>(g, moe_tile_rows(T), 2 * kInter / TN, moe_max_tiles(T), stream);
 }
 
 void moe_down(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w, __nv_bfloat16* down,
               cudaStream_t stream) {
-  const GemmArgs g = expert_args(e.w2, e.w2_scale, e.w2_factor, act, w, down, e.slot_map, e.slot_stride);
+  if (e.fmt2 >= 2) {
+    moe_down_xq(e, act, T, w, down, stream);
+    return;
+  }
+  const GemmArgs g = expert_args(e.w2, e.w2_scale, e.w2_factor, act, w, down, e.slot_map, e.slot_ptr, e.off2, e.off2s);
   if (e.fmt == 0) launch_rows<FMT_NVFP4, Mode::Down, kInter>(g, moe_tile_rows(T), kHidden / TN, moe_max_tiles(T), stream);
   else launch_rows<FMT_MXFP8, Mode::Down, kInter>(g, moe_tile_rows(T), kHidden / TN, moe_max_tiles(T), stream);
 }

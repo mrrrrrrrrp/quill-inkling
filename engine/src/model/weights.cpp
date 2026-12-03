@@ -10,7 +10,9 @@
 #include "model/experts.h"
 
 #include "core/device.h"
+#include "core/gguf.h"
 #include "core/safetensors.h"
+#include "model/weight_source.h"
 #include "kernels/dense/dense.h"
 #include "kernels/draft/shortlist.h"
 #include "model/model_kernels.h"
@@ -19,6 +21,7 @@
 #include <spdlog/spdlog.h>
 
 #include <cstdlib>
+#include <functional>
 
 #include <cmath>
 #include <cstring>
@@ -68,7 +71,7 @@ std::vector<float> host_f32(const SafetensorsModel& m, const std::string& name) 
 
 class Loader {
  public:
-  Loader(const SafetensorsModel& m, DeviceUploader& up, cudaStream_t stream, std::vector<DeviceBuffer>& storage)
+  Loader(const WeightSource& m, DeviceUploader& up, cudaStream_t stream, std::vector<DeviceBuffer>& storage)
       : m_(m), up_(up), stream_(stream), storage_(storage) {}
 
   void* alloc(std::size_t bytes) {
@@ -92,23 +95,24 @@ class Loader {
 
   // f32(name): checkpoint tensor as FP32 (weights.load_layer's `f32`), viewed with `shape`.
   Tensor f32(const std::string& name, std::initializer_list<std::int32_t> shape) {
-    return upload_f32(host_f32(m_, name), shape);
+    return upload_f32(m_.f32(name), shape);
   }
 
-  // Queues the raw bytes of `name` (rows [0, rows) if rows >= 0) for upload to `dst`.
-  void queue(const std::string& name, void* dst, std::int64_t rows = -1) {
-    const SafetensorsRef ref = m_.at(name);
-    UploadRequest r = upload_request(ref, dst);
-    if (rows >= 0) r.bytes = ref->bytes / std::uint64_t(ref->shape[0]) * std::uint64_t(rows);
-    pending_.push_back(r);
-  }
-
-  // Raw checkpoint tensor (any dtype) in new device memory, uploaded at flush().
-  Tensor raw(const std::string& name) {
-    const SafetensorsRef ref = m_.at(name);
-    void* d = alloc(ref->bytes);
-    queue(name, d);
-    return ref->view(d);
+  // Rows [0, rows) of the BF16 [*, cols] matrix `name` to `dst`: safetensors bytes are queued for the uploader
+  // (flush), a GGUF tensor is dequantised to BF16 on the host and copied now.
+  void queue_bf16(const std::string& name, void* dst, std::int64_t rows, std::int64_t cols) {
+    if (const SafetensorsModel* st = m_.safetensors()) {
+      const SafetensorsRef ref = st->at(name);
+      if (ref->dtype != "BF16" || ref->numel() % cols || ref->numel() / cols < rows)
+        throw std::runtime_error("weights: " + name + " must be BF16 [" + std::to_string(rows) + ", " +
+                                 std::to_string(cols) + "]");
+      UploadRequest r = upload_request(ref, dst);
+      r.bytes = std::uint64_t(rows) * std::uint64_t(cols) * 2;
+      pending_.push_back(r);
+      return;
+    }
+    const std::vector<std::uint16_t> b = m_.bf16_rows(name, rows, cols);
+    CUDA_CHECK(cudaMemcpy(dst, b.data(), b.size() * 2, cudaMemcpyHostToDevice));
   }
 
   void flush() {
@@ -116,11 +120,11 @@ class Loader {
     pending_.clear();
   }
 
-  const SafetensorsModel& model() const { return m_; }
+  const WeightSource& model() const { return m_; }
   cudaStream_t stream() const { return stream_; }
 
  private:
-  const SafetensorsModel& m_;
+  const WeightSource& m_;
   DeviceUploader& up_;
   cudaStream_t stream_;
   std::vector<DeviceBuffer>& storage_;
@@ -236,7 +240,7 @@ Dense to_fp6(Loader& ld, const Tensor& bf16, int rows, int cols) {
 }
 
 Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8) {
-  const SafetensorsModel& m = ld.model();
+  const WeightSource& m = ld.model();
   const std::string p = "model.llm.layers." + std::to_string(l) + ".";
   Layer layer;
   layer.idx = l;
@@ -262,11 +266,9 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8) {
   DeviceBuffer proj_tmp, wo_tmp;
   Tensor wproj_bf16, wo_bf16;
   auto queue_bf16_rows = [&](const std::string& name, void* dst, int rows, int cols) {
-    const SafetensorsRef ref = m.at(name);
-    if (ref->dtype != "BF16" || ref->numel() != std::int64_t(rows) * cols)
-      throw std::runtime_error("weights: " + name + " must be BF16 [" + std::to_string(rows) + ", " +
-                               std::to_string(cols) + "]");
-    ld.queue(name, dst);
+    if (m.numel(name) != std::int64_t(rows) * cols)
+      throw std::runtime_error("weights: " + name + " must be [" + std::to_string(rows) + ", " + std::to_string(cols) + "]");
+    ld.queue_bf16(name, dst, rows, cols);
   };
   {
     void* d = dense_fp8 ? (proj_tmp = DeviceBuffer(std::size_t(R) * H * 2)).p : ld.alloc(std::size_t(R) * H * 2);
@@ -292,10 +294,10 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8) {
   layer.mlp_conv = ld.f32(p + "mlp_sconv.weight", {H, CONV_K});
   layer.router = ld.f32(p + "mlp.gate.weight", {EXPERTS, H});
   layer.router_bias = ld.f32(p + "mlp.gate.bias", {EXPERTS});
-  layer.router_bf16 = ld.upload_bf16(host_f32(m, p + "mlp.gate.weight"), {EXPERTS, H});  // exact
+  layer.router_bf16 = ld.upload_bf16(m.f32(p + "mlp.gate.weight"), {EXPERTS, H});  // exact
   if (l > 0) {
     const std::string qn = "model.llm.attn_res.attn_queries." + std::to_string(l - 1);
-    const std::int32_t nq = std::int32_t(m.at(qn)->numel() / H);
+    const std::int32_t nq = std::int32_t(m.numel(qn) / H);
     layer.attn_query = ld.f32(qn, {nq, H});
   }
   layer.mlp_query = ld.f32("model.llm.attn_res.mlp_queries." + std::to_string(l), {1, H});
@@ -306,11 +308,11 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8) {
     if (layer.full) {
       const char* names[3] = {"q_input_norm.weight", "k_input_norm.weight", "v_input_norm.weight"};
       for (int g = 0; g < 3; ++g) {
-        const std::vector<float> v = host_f32(m, p + names[g]);
+        const std::vector<float> v = m.f32(p + names[g]);
         std::copy(v.begin(), v.end(), n3.begin() + std::ptrdiff_t(g) * H);
       }
     } else {
-      const std::vector<float> v = host_f32(m, p + "attn_norm.weight");
+      const std::vector<float> v = m.f32(p + "attn_norm.weight");
       for (int g = 0; g < 3; ++g) std::copy(v.begin(), v.end(), n3.begin() + std::ptrdiff_t(g) * H);
     }
     layer.attn_norm3 = ld.upload_f32(n3, {3, H});
@@ -324,9 +326,9 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8) {
     std::vector<float> down[4], forget[4], gain[4];
     for (int g = 0; g < 4; ++g) {
       const std::string c = p + "controllers." + ckpt[g] + ".";
-      down[g] = host_f32(m, c + "down_weight");
-      forget[g] = host_f32(m, c + "forget_weight");
-      gain[g] = host_f32(m, c + "gain_weight");
+      down[g] = m.f32(c + "down_weight");
+      forget[g] = m.f32(c + "forget_weight");
+      gain[g] = m.f32(c + "gain_weight");
     }
     auto stack = [](std::vector<float>* parts, int n) {
       std::vector<float> out;
@@ -365,11 +367,13 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8) {
   const std::string e = p + "mlp.experts.";
   Experts& ex = layer.experts;
   ex.fmt = fmt;
-  const bool nv = fmt == ExpertFormat::NVFP4;
-  const std::string want_codes = nv ? "U8" : "F8_E4M3", want_scales = nv ? "F8_E4M3" : "U8";
-  if (m.at(e + "w13_weight")->dtype != want_codes || m.at(e + "w13_weight_scale")->dtype != want_scales ||
-      m.at(e + "w2_weight")->dtype != want_codes || m.at(e + "w2_weight_scale")->dtype != want_scales)
-    throw std::runtime_error("weights: layer " + std::to_string(l) + " experts do not match their format");
+  if (const SafetensorsModel* st = m.safetensors()) {  // GGUF experts are checked by ExpertStore::load_host_gguf
+    const bool nv = fmt == ExpertFormat::NVFP4;
+    const std::string want_codes = nv ? "U8" : "F8_E4M3", want_scales = nv ? "F8_E4M3" : "U8";
+    if (st->at(e + "w13_weight")->dtype != want_codes || st->at(e + "w13_weight_scale")->dtype != want_scales ||
+        st->at(e + "w2_weight")->dtype != want_codes || st->at(e + "w2_weight_scale")->dtype != want_scales)
+      throw std::runtime_error("weights: layer " + std::to_string(l) + " experts do not match their format");
+  }
 
   ld.flush();
   nvfp4_sim(wproj_bf16, R, H, 1, ld.stream());
@@ -390,17 +394,56 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8) {
 
 }  // namespace
 
-Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t stream, bool mxfp8_as_nvfp4) {
-  const SafetensorsModel m(model_dir);
+namespace {
+
+// quill GSQ-RCO: the layers' expert formats from the GGUF's tensor types
+std::array<ExpertFormat, LAYERS> gguf_expert_formats(const GgufFile& g) {
+  auto xtype = [](const GgufTensor& t) {
+    namespace xm = kernels::moe;
+    switch (t.type) {
+      case ggml::Type::IQ1_S: return xm::XType::IQ1_S;
+      case ggml::Type::IQ2_XXS: return xm::XType::IQ2_XXS;
+      case ggml::Type::IQ2_XS: return xm::XType::IQ2_XS;
+      case ggml::Type::IQ2_S: return xm::XType::IQ2_S;
+      case ggml::Type::IQ3_XXS: return xm::XType::IQ3_XXS;
+      case ggml::Type::IQ3_S: return xm::XType::IQ3_S;
+      case ggml::Type::IQ4_NL: return xm::XType::IQ4_NL;
+      case ggml::Type::Q2_0: return xm::XType::Q2_0;
+      default: throw std::runtime_error(std::string("weights: unsupported GGUF expert type ") + ggml::name(t.type) + " (" + t.name + ")");
+    }
+  };
+  std::array<ExpertFormat, LAYERS> f{};
+  for (int l = 0; l < LAYERS; ++l) {
+    const std::string b = "blk." + std::to_string(l) + ".";
+    f[l] = ExpertFormat{xtype(g.at(b + "ffn_gate_up_exps.weight")), xtype(g.at(b + "ffn_down_exps.weight"))};
+  }
+  return f;
+}
+
+void check_gguf_model(const GgufFile& g) {
+  const std::string arch = g.string("general.architecture").value_or("");
+  if (arch != "inkling2_loop") throw std::runtime_error("weights: GGUF architecture '" + arch + "', expected inkling2_loop");
+  auto need = [&](const char* key, double want) {
+    const auto v = g.number(std::string("inkling2_loop.") + key);
+    if (!v || *v != want)
+      throw std::runtime_error(std::string("weights: GGUF ") + key + " = " + (v ? std::to_string(*v) : "missing") +
+                               ", expected " + std::to_string(want));
+  };
+  need("block_count", LAYERS), need("embedding_length", HIDDEN), need("expert_count", EXPERTS);
+  need("expert_feed_forward_length", INTER), need("loop.start", 6), need("loop.end", 18);
+}
+
+Weights load_weights_from(const WeightSource& m, const std::array<ExpertFormat, LAYERS>& formats,
+                          const std::function<void(ExpertStore&)>& load_experts, bool dense_fp8, cudaStream_t stream) {
   DeviceUploader up;
   Weights w;
   w.dense_fp8 = dense_fp8;
-  w.expert_formats = expert_formats(model_dir);
+  w.expert_formats = formats;
   w.storage.reserve(4096);
   Loader ld(m, up, stream, w.storage);
   const int H = HIDDEN;
   w.experts = std::make_shared<ExpertStore>();
-  w.experts->load_host(model_dir, w.expert_formats, mxfp8_as_nvfp4);
+  load_experts(*w.experts);
   const std::array<ExpertFormat, LAYERS> file_formats = w.expert_formats;
   w.expert_formats = w.experts->formats();
   for (int l = 0; l < LAYERS; ++l) w.layers.push_back(load_layer_into(ld, l, file_formats[l], dense_fp8));
@@ -408,9 +451,22 @@ Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t str
 
   // message_queries [12, 4, H] = cat([queries[:, :1], kv_queries, queries[:, 1:]], dim=1) with queries and
   // kv_queries [24, H] unflattened to [12, 2, H]
-  {
-    const std::vector<float> q = host_f32(m, "model.llm.middle_cycle_cross_pass_queries");
-    const std::vector<float> kv = host_f32(m, "model.llm.middle_cycle_cross_pass_kv_queries");
+  if (const GgufFile* g = m.gguf()) {  // quill GSQ-RCO: llama.cpp stores the 4 rows of core layer 6 + i as blk.<6+i>.loop_msg_query
+    std::vector<float> mq;
+    int n = 0;
+    for (int l = 0; l < LAYERS; ++l) {
+      const GgufTensor* t = g->find("blk." + std::to_string(l) + ".loop_msg_query.weight");
+      if (!t) continue;
+      if (t->numel() != 4 * H) throw std::runtime_error("weights: " + t->name + " is not [4, H]");
+      const std::vector<float> v = g->read_f32(*t);
+      mq.insert(mq.end(), v.begin(), v.end());
+      ++n;
+    }
+    if (n != 12) throw std::runtime_error("weights: the GGUF has " + std::to_string(n) + " loop_msg_query tensors, expected 12");
+    w.message_queries = ld.upload_f32(mq, {n, 4, H});
+  } else {
+    const std::vector<float> q = m.f32("model.llm.middle_cycle_cross_pass_queries");
+    const std::vector<float> kv = m.f32("model.llm.middle_cycle_cross_pass_kv_queries");
     const int n = int(q.size() / H / 2);
     std::vector<float> mq(std::size_t(n) * 4 * H);
     for (int i = 0; i < n; ++i) {
@@ -422,8 +478,15 @@ Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t str
   }
   // quill: the embedding table (0.93 GB, one row read per token) in mapped pinned host memory instead of VRAM;
   // the embedding kernels read their rows over PCIe (UVA), the freed VRAM holds ~200 more experts
-  {
-    const SafetensorsRef ref = m.at("model.llm.embed.weight");
+  if (const GgufFile* g = m.gguf()) {
+    const GgufTensor& t = g->at("token_embd.weight");
+    if (t.type != ggml::Type::BF16 || t.ne[0] != H) throw std::runtime_error("weights: token_embd must be BF16 [V, H]");
+    auto buf = std::make_shared<MappedHostBuffer>(t.bytes);
+    g->read(t, buf->data());
+    w.embed = rm(buf->device_ptr(), DType::BF16, {std::int32_t(t.ne[1]), H});
+    w.host_embed = buf;
+  } else {
+    const SafetensorsRef ref = m.safetensors()->at("model.llm.embed.weight");
     if (ref->dtype != "BF16") throw std::runtime_error("weights: embed must be BF16");
     auto buf = std::make_shared<MappedHostBuffer>(ref->bytes);
     ref.file->read_range(ref->offset, ref->bytes, buf->data());
@@ -436,10 +499,9 @@ Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t str
   DeviceBuffer unembed_tmp;
   {
     const std::string name = "model.llm.unembed.weight";
-    if (m.at(name)->dtype != "BF16") throw std::runtime_error("weights: unembed must be BF16");
     const std::size_t bytes = std::size_t(UNPADDED_VOCAB) * H * 2;
     void* d = dense_fp8 ? (unembed_tmp = DeviceBuffer(bytes)).p : ld.alloc(bytes);
-    ld.queue(name, d, UNPADDED_VOCAB);  // unembed[:UNPADDED_VOCAB]
+    ld.queue_bf16(name, d, UNPADDED_VOCAB, H);  // unembed[:UNPADDED_VOCAB]
     ld.flush();
     const Tensor bf = rm(d, DType::BF16, {UNPADDED_VOCAB, H});
     nvfp4_sim(bf, UNPADDED_VOCAB, H, 4, stream);
@@ -499,10 +561,30 @@ Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t str
   return w;
 }
 
+}  // namespace
+
+Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t stream, bool mxfp8_as_nvfp4) {
+  const WeightSource m(model_dir);
+  const std::array<ExpertFormat, LAYERS> file_formats = expert_formats(model_dir);
+  return load_weights_from(m, file_formats,
+                           [&](ExpertStore& es) { es.load_host(model_dir, file_formats, mxfp8_as_nvfp4); }, dense_fp8, stream);
+}
+
+// quill GSQ-RCO: every weight from a GGUF file (experts as planar ggml blocks, dense tensors dequantised to BF16 and
+// then converted like the checkpoint's)
+Weights load_weights_gguf(const fs::path& gguf_path, bool dense_fp8, cudaStream_t stream) {
+  auto g = std::make_shared<const GgufFile>(gguf_path);
+  check_gguf_model(*g);
+  const WeightSource m(g);
+  const std::array<ExpertFormat, LAYERS> formats = gguf_expert_formats(*g);
+  spdlog::info("weights: GGUF {} ({} tensors)", gguf_path.string(), g->tensors().size());
+  return load_weights_from(m, formats, [&](ExpertStore& es) { es.load_host_gguf(*g, formats); }, dense_fp8, stream);
+}
+
 Layer load_layer(const fs::path& model_dir, int l, bool dense_fp8, cudaStream_t stream,
                  std::vector<DeviceBuffer>& storage) {
   if (l < 0 || l >= LAYERS) throw std::invalid_argument("load_layer: layer out of range");
-  const SafetensorsModel m(model_dir);
+  const WeightSource m(model_dir);
   DeviceUploader up;
   Loader ld(m, up, stream, storage);
   Layer layer = load_layer_into(ld, l, expert_formats(model_dir)[l], dense_fp8);

@@ -93,7 +93,7 @@ ingine_add_component(src/engine)
 ingine_add_component(src/serve)
 
 if(INGINE_BUILD_APPS)
-  foreach(app serve bench validate kld)
+  foreach(app serve bench validate kld gguf)
     ingine_add_component(apps/${app})
   endforeach()
 endif()
