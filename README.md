@@ -18,7 +18,8 @@ on the CPU. It serves an **OpenAI-compatible API** and a **chat page** in your b
 A Windows installer, written in Rust, checks your hardware, picks the settings, downloads and verifies everything,
 and sets up a Start-menu launcher.
 
-**RTX 30 (experimental, v0.2.1):** the installer now accepts RTX 30 cards. This is untested on Windows; reports are welcome.
+**RTX 30 (experimental, v0.2.1):** the installer accepts RTX 30 cards. This is untested on Windows; reports are welcome.
+**The v0.2.1 release is still building:** until it appears on the [releases page](../../releases), the download is v0.2.0, which does not install on RTX 30.
 
 ## GSQ-RCO weights (new in v0.2.0)
 
