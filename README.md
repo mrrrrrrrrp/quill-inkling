@@ -1,27 +1,38 @@
-# Inkling 2 Mini, local: 100-150+ tok/s with a 600k context on a 12 GB RTX 40 card
+# Inkling 2 Mini, local: ~180 tok/s with a 600k context on a 12 GB RTX 40 card
 
 **quill** is an inference engine (C++/CUDA, no Python at run time) written for one model: **Inkling 2 Mini**
-(abliterated), with **DFlash2** speculative decoding. The experts that fit in VRAM run on the GPU, and the rest run
+(original, abliterated, or the GSQ-RCO GGUF), with **DFlash2** speculative decoding. The experts that fit in VRAM run on the GPU, and the rest run
 on the CPU. It serves an **OpenAI-compatible API** and a **chat page** in your browser.
 
-- **Fast:** 100+ tok/s decode with a 600k-token context, on a 12 GB RTX 40 card and 32 GB of RAM.
+- **Faster with the GSQ-RCO weights (new):** ~180 tok/s in the author's everyday chat on a 12 GB RTX 4070 SUPER.
+  [Details](#gsq-rco-weights-new-in-v020).
+- **Fast with the original weights:** 100+ tok/s decode with a 600k-token context, on a 12 GB RTX 40 card and 32 GB of RAM.
 - **Faster on 16 GB cards:** a tester's **RTX 4080 SUPER** reached **~200 tok/s** decode with a bit more of the model
   kept on the GPU. 16 GB RTX 40 cards are supported, and the installer gives them the larger VRAM budget
   automatically.
-- **Higher quality than Unsloth's UD-Q4_K_XL:** mean KL divergence from the full-precision model is 0.0071, against
+- **Original weights: higher quality than Unsloth's UD-Q4_K_XL:** mean KL divergence from the full-precision model is 0.0071, against
   0.0107 for UD-Q4_K_XL.[¹](#quality-note)
-- **Images included:** the vision encoder and projector run on the CPU, so they take no VRAM. See
+- **Images included** (original weights): the vision encoder and projector run on the CPU, so they take no VRAM. See
   [Images](#images).
 
 A Windows installer, written in Rust, checks your hardware, picks the settings, downloads and verifies everything,
 and sets up a Start-menu launcher.
 
-## GSQ-RCO weights (new)
+## GSQ-RCO weights (new in v0.2.0)
 
-The installer can use ISTA-DASLab's [GSQ-RCO IQ3_S GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)
-instead of the original weights (installer: Weights, or `--weights gsq`; server: `--gguf <file>`). Experts are smaller,
-so more fit in VRAM: 141.5 tok/s vs about 120 tok/s on the author's replay (RTX 4070 SUPER). Text only, without
-abliteration. Quality figures are the model authors'; quill has not measured KLD for these weights.
+The installer's **Weights** choice can use ISTA-DASLab's
+[GSQ-RCO IQ3_S GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) instead of the original weights
+(command line: `--weights gsq`; server: `--gguf <file>`). Its experts are about 30% smaller, so far more of them fit
+in VRAM.
+
+| RTX 4070 SUPER 12 GB, temperature 1, DFlash2 | |
+|---|---|
+| Everyday chat (the author's use) | **~180 tok/s** |
+| 12-prompt replay benchmark | 120-141 tok/s, depending on other GPU use (original weights: ~120) |
+| Download | ~12 GB instead of ~20 GB |
+
+It is text only (no images) and runs without abliteration. Its quality figures are the model authors'; quill has not
+measured KLD for these weights, so the quality numbers elsewhere on this page are for the original weights.
 
 ## With or without abliteration
 
@@ -91,7 +102,7 @@ your machine.
    may warn about an unsigned program: click **More info → Run anyway**.
 2. The window shows your hardware, a verdict and the settings it picked. Choose a folder (default
    `%LOCALAPPDATA%\Inkling`) and click **Install**.
-   - Models: ~20 GB from Hugging Face at pinned revisions, no login needed.
+   - Models: ~20 GB (GSQ-RCO: ~12 GB) from Hugging Face at pinned revisions, no login needed.
    - Engine: ~160 MB prebuilt.
    - cuBLAS: ~400 MB from NVIDIA.
 
@@ -218,7 +229,7 @@ runs in FP32 on the CPU cores.
 | `app/chat.html` | The chat page the server serves at `/` |
 | `bench/` | Benchmark scripts, replay sets, trace simulator, results. [`FINDINGS.md`](bench/FINDINGS.md): speed ideas already tested |
 | `data/` | WikiText-2 excerpt for the quality (KLD) check |
-| `models/PINS.txt` | Pinned Hugging Face revisions of the three model repositories |
+| `models/PINS.txt` | Pinned Hugging Face revisions of the model repositories |
 
 ### Building a release
 
@@ -239,11 +250,13 @@ archives. Then set `CUDA_PATH` to that folder and `CUDACXX` to its `bin\nvcc.exe
 - **quill** is a fork of **ingine** by satellitedown, which adapts fngine (Apache-2.0). See
   [`engine/NOTICE`](engine/NOTICE) for the full chain and the vendored libraries in `engine/third_party`, which keep
   their own licenses.
-- **Models**, downloaded from Hugging Face and not included here, all Apache-2.0:
+- **Models**, downloaded from Hugging Face and not included here, Apache-2.0 unless noted:
   - [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
   - [incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) (the drafter)
   - [satellitedown/Inkling-2-Mini-abliterated-ingine](https://huggingface.co/satellitedown/Inkling-2-Mini-abliterated-ingine)
     (the abliteration)
+- [ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) (optional
+  weights), under its model card's license terms.
 - **cuBLAS** is downloaded from NVIDIA's CUDA redistributables, under the CUDA Toolkit license.
 - `data/wikitext2_test_head.txt` is an excerpt of WikiText-2 (Merity et al., 2016), CC BY-SA 3.0.
 - Everything else in this repository is under the [Apache License 2.0](LICENSE).

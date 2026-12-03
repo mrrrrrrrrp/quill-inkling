@@ -1,13 +1,13 @@
-## New in v0.1.3
+## New in v0.2.0
 
-- **Added an unabliterated option.** `Inkling-Setup-Original.exe` installs the original model (API model id
-  `inkling-2-mini`). **Choose it for the model's original quality:** abliteration can worsen overall model
-  performance.
-- The installer has a "Remove refusals (abliteration)" checkbox with that warning. It is also `abliterated` in
-  `inkling.toml` and `--abliteration on|off` on the command line.
-- Existing installs stay abliterated unless you change it. The engine's speed and math are unchanged.
+- **GSQ-RCO weights.** Pick **Weights: GSQ-RCO IQ3_S** in the installer (or `--weights gsq`) to run ISTA-DASLab's
+  GGUF: ~180 tok/s in the author's everyday chat on an RTX 4070 SUPER, ~12 GB download. Text only, no abliteration;
+  quill has not measured its quality (KLD).
+- Merged #1 by @BonnyMT: Linux builds and RTX 30 support when building from source (not in this Windows prebuilt),
+  `--reasoning-effort`, and `/props` and `/slots` endpoints.
+- The default is still the original weights.
 
-**Updating:** close the Inkling server window, run an installer, keep the same folder, set the checkbox and click
+**Updating:** close the Inkling server window, run an installer, keep the same folder, pick your weights and click
 **Update / repair**. Downloaded models are kept.
 
 ---
