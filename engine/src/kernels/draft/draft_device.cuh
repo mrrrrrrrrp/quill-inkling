@@ -1,6 +1,7 @@
 // Device helpers shared by the DSpark draft and speculative-acceptance kernels.
 #pragma once
 
+#include "kernels/common/fp8_compat.cuh"
 #include "core/device.h"
 #include "kernels/common/pdl.cuh"
 #include "kernels/draft/rng.h"
@@ -26,7 +27,7 @@ __device__ __forceinline__ void store_cache(void* cache, size_t at, float x, boo
 // 2 E4M3 (low 16 bits of u) -> BF16x2, exact: one cvt.rn.bf16x2.e4m3x2 on sm_120a (cuda_fp8.hpp)
 __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {
   // quill (sm_89): E4M3 -> f16x2 (exact), then f16 -> bf16 (exact for every E4M3 value)
-  const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(u & 0xffffu), __NV_E4M3);
+  const __half2_raw h = quill_fp8::cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(u & 0xffffu), __NV_E4M3);
   const float lo = __half2float(__half(__half_raw{h.x})), hi = __half2float(__half(__half_raw{h.y}));
   const __nv_bfloat162 b = __floats2bfloat162_rn(lo, hi);
   return *reinterpret_cast<const uint32_t*>(&b);

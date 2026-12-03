@@ -44,6 +44,7 @@
 #include "kernels/moe/moe.h"
 
 #include "kernels/common/l2.cuh"
+#include "kernels/common/fp8_compat.cuh"
 
 #include "core/device.h"
 
@@ -160,9 +161,7 @@ __device__ __forceinline__ Chunk<FMT> load_chunk(const uint8_t* codes, const uin
 // ------------------------------------------------------------------------------------------ decode
 
 __device__ __forceinline__ uint32_t f16x2_from_e4m3x2(uint16_t v) {
-    uint32_t r;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(v));
-    return r;
+    return quill_fp8::f16x2_bits_from_e4m3x2(v);  // sm_89+: the cvt; RTX 30: exact bit placement (fp8_compat.cuh)
 }
 
 // quill (sm_89): no cvt.f16x2.e2m1x2 before Blackwell. Each nibble s.e1.e0.m is placed into f16 bits as

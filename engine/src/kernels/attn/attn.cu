@@ -76,6 +76,7 @@
 // * Capturable: no allocation, no host sync, current stream; positions come from `pos` on the device.
 // * Positions are int32 on the device (row offsets 64-bit); the host caps full caches at 2^30 rows.
 // Ported from engine/csrc/attn/attn.cu (kernel bodies unchanged; torch launcher -> raw pointers).
+#include "kernels/common/fp8_compat.cuh"
 #include "kernels/attn/attn.h"
 
 #include "kernels/common/l2.cuh"
@@ -242,7 +243,7 @@ __device__ __forceinline__ void unpack8(const uint4 u, float f[8]) {
 
 // E4M3 pair (low byte = lower dim) to floats, exact (cvt.f16x2.e4m3x2, then FP16 -> FP32)
 __device__ __forceinline__ float2 e4m3x2_f2(uint32_t pair) {
-    return __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(pair), __NV_E4M3)));
+    return __half22float2(__half2(quill_fp8::cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(pair), __NV_E4M3)));
 }
 
 // 8 E4M3 values (dims 8c..8c+7, byte 0 = lowest dim)
@@ -255,7 +256,7 @@ __device__ __forceinline__ void unpack8(const uint2 u, float f[8]) {
 
 // x rounded to E4M3: nearest even, saturated to +-448 (torch: x.clamp(-448, 448).to(float8_e4m3fn))
 __device__ __forceinline__ float e4m3r(float x) {
-    return __half2float(__half(__nv_cvt_fp8_to_halfraw(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3), __NV_E4M3)));
+    return __half2float(__half(quill_fp8::cvt_fp8_to_halfraw(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3), __NV_E4M3)));
 }
 
 // two floats holding E4M3 values to their bytes (a in the low byte)

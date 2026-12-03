@@ -245,6 +245,9 @@ inline float act_fn(float g, float u) {  // bf16 inputs; softcap(g,4) sigmoid(g)
 // re-reads come from the 96 MB L3 instead of DRAM. Measured on this 5800X3D (bench/ntbench.cpp): a
 // PREFETCHNTA every 64 B keeps a 60 MB keep-set readable at 151 GB/s after 300 MB of streaming (+238% vs
 // plain loads) while the stream itself stays at full DRAM rate. QUILL_NT_STREAM=0 disables.
+#ifndef _MSC_VER
+#define __forceinline inline __attribute__((always_inline))
+#endif
 __forceinline void nt_stream(const void* p, std::size_t bytes) {
   const char* q = static_cast<const char*>(p);
   for (std::size_t o = 0; o != bytes; o += 64) _mm_prefetch(q + o, _MM_HINT_NTA);

@@ -35,13 +35,13 @@ __device__ __forceinline__ void fp6_e4m3x8(uint32_t n, uint32_t e1, uint32_t sg,
 }
 
 __device__ __forceinline__ float e4m3_float(uint32_t b) {
-  const __half_raw h = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(b & 0xffu), __NV_E4M3);
+  const __half_raw h = quill_fp8::cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(b & 0xffu), __NV_E4M3);
   return __half2float(__half(h));
 }
 
 // 2 E4M3 (low 16 bits of u) x s -> BF16x2
 __device__ __forceinline__ uint32_t e4m3x2_scaled_bf16x2(uint32_t u, float s) {
-  const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(u & 0xffffu), __NV_E4M3);
+  const __half2_raw h = quill_fp8::cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(u & 0xffffu), __NV_E4M3);
   const float2 f = __half22float2(__half2(h));
   const __nv_bfloat162 b = __floats2bfloat162_rn(f.x * s, f.y * s);
   return *reinterpret_cast<const uint32_t*>(&b);

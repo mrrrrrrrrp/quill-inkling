@@ -121,7 +121,8 @@ int main(int argc, char** argv) {
   bool no_kv_q4 = false, keep_mxfp8 = false, no_adapt = false;
   double skip_cold = 0;
   bool skip_no_renorm = false;
-  std::string draft_dir, ui_file;
+  std::string draft_dir, ui_file, reasoning_effort;
+  ap.option("--reasoning-effort", "", "quill: reasoning_effort of requests that omit it (none, low, medium, high, xhigh)", &reasoning_effort);
   ap.option("--draft-dir", "", "quill: DFlash2 drafter directory (with --spec)", &draft_dir);
   ap.option("--ui", "", "quill: HTML page served at / (the chat app)", &ui_file);
   ap.option("--vram-cap-gib", "", "quill: total device memory in use (every process) is kept below this", &vram_cap);
@@ -207,6 +208,7 @@ int main(int argc, char** argv) {
     ingine::serve::ServerOptions server_options;
     server_options.max_queue = max_queue;
     server_options.ui_file = ui_file;
+    server_options.reasoning_effort = reasoning_effort;
     server_options.vram_used_mib = [] { return double(ingine::model::vram_used_bytes()) / 1048576.0; };
     server_options.max_model_len = max_model_len;
     server_options.model_id = model_id;

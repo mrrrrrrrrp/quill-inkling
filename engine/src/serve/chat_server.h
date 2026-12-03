@@ -28,6 +28,7 @@ struct ServerOptions {
   std::string model_id;   // model name reported by the API; empty: generator.model_id()
   model::Sampling sampling;  // temperature / top_p / top_k of requests that omit them
   ImageOptions images;       // image input; in effect only when the generator supports images
+  std::string reasoning_effort;        // quill: effort of requests that omit it; empty: template default
   std::string ui_file;                 // quill: page served at GET / (read per request); empty: none
   std::function<double()> vram_used_mib;  // quill: reported by /health when set
 };
@@ -65,6 +66,7 @@ class ChatServer {
   const int max_model_len_;
   const model::Sampling sampling_defaults_;
   const ImageOptions image_options_;
+  const std::string default_effort_;
   const int64_t created_;
   const std::string ui_file_;
   const std::function<double()> vram_used_mib_;
