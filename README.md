@@ -123,7 +123,8 @@ your machine.
 | RTX 50 (Blackwell) | Should work | The prebuilt engine includes `sm_120a` code. Not confirmed on an RTX 50 yet. |
 | 8 GB RTX 40/50 | Experimental | 262k context, few experts on the GPU, much slower |
 | 24 GB RAM | Experimental | ~14 GB is pinned for the experts, so loading may fail |
-| 16 GB RAM, RTX 30 or older, no AVX2 | Not supported as is | The engine needs changes; AGENTS.md describes them |
+| RTX 30 | Build from source | Not in the installer or the prebuilt engine. Build with `engine/build.cmd 86` or on Linux (contributed by @BonnyMT, who measured 71-85 tok/s on an RTX 3060 12 GB with the original weights) |
+| 16 GB RAM, RTX 20 or older, no AVX2 | Not supported as is | The engine needs changes; AGENTS.md describes them |
 
 Every setting is in `inkling.toml` in the install folder, with a comment on each line. Edit it and restart Inkling.
 

@@ -182,19 +182,14 @@ Install and you're done. Nothing to tune.
 - **Re-tune the platform knobs.** Blackwell machines usually have PCIe 5 and DDR5: re-tune `QUILL_ASSIST` and
   `cpu_threads`.
 
-### RTX 30 or older (compute ≤ 8.6): not supported as is
-The kernels use FP8 E4M3 conversion instructions that need compute 8.9:
-- in the scales of FP6, NVFP4 and FP4
-- in the drafter
-- in prefill
+### RTX 30 (compute 8.6): build from source
+Supported in the source since v0.2.0 (PR #1 by @BonnyMT): `src/kernels/common/fp8_compat.cuh` decodes E4M3 in
+software below compute 8.9. Build with `engineuild.cmd 86` (Windows, untested) or CMake with
+`-DCMAKE_CUDA_ARCHITECTURES=86` on Linux. The prebuilt engine has no sm_86 code and the installer still reports
+RTX 30 as unsupported. The contributor measured on an RTX 3060 12 GB, Linux, original weights: KLD 0.0069, 71-85
+tok/s. Not tested: other RTX 30 cards, and the GSQ-RCO weights on any RTX 30.
 
-These appear in 14 files: `src/kernels/{attn/attn.cu, dense/{dense.cuh,fp4.cuh,fp6.cuh,gemv.cu},
-draft/{attention.cu,draft_device.cuh,fold.cu}, moe/{dequant.cu,moe.cu},
-prefill/{attention.cu,common.cuh,rows.cu,wgemm.cu}}`.
-
-A port would replace every E4M3 → f16/bf16/f32 conversion with a software decode (a 256-entry table in shared
-memory, or bit manipulation), build with `--arch 86`, and pass the KLD bar. It is real work; tell the user before
-starting. An RTX 3090's 24 GB would hold every expert, so the CPU-tier caveats above also apply.
+### RTX 20 or older: not supported
 
 ### 8 GB cards (4060, 4060 Ti 8 GB, laptops)
 - **Settings:** the installer sets a ~7.2 GiB cap and a 262k context. Few experts stay on the GPU, so decode
@@ -225,9 +220,8 @@ starting. An RTX 3090's 24 GB would hold every expert, so the CPU-tier caveats a
 
 ### Linux
 - **The installer is Windows-only.**
-- **Upstream ingine built on Linux with GCC**, and `CMakeLists.txt` still finds `nvcc` in `/opt/cuda` or a private
-  toolkit. quill has only been built with MSVC, so expect small fixes: host memory and VMM code in `src/core/`,
-  `/arch:AVX2` → `-mavx2 -mfma`.
+- **The engine builds with GCC** since v0.2.0 (PR #1), tested by its contributor on an RTX 3060 before the GSQ-RCO
+  code was merged; the merged code has not been built on Linux.
 - **Running it:** start `ingine-serve` with the arguments from `inkling-cli command` (or `server_args` in
   `installer/src/config.rs`). Set `QUILL_PASSES=3`.
 
