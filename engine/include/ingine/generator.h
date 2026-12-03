@@ -126,6 +126,9 @@ struct RuntimeOptions {
   bool mxfp8_as_nvfp4 = false;
   bool adaptive_experts = true;
   bool shared_region = true;
+  // quill GSQ-RCO: load every weight from this GGUF file (llama.cpp inkling2_loop, e.g. ISTA-DASLab's GSQ-RCO quants)
+  // instead of model_dir's safetensors; model_dir still provides the tokenizer and chat template
+  std::filesystem::path gguf;
   std::filesystem::path draft_dir;  // with spec: a DFlash2 drafter directory (else DSpark from model_dir)  // q4 KV and NVFP4 expert slots share one device region (short contexts get more experts)  // follow the conversation's routing with the GPU expert pool (residency.cpp)
   int adapt_interval = 16, adapt_swaps = 32, adapt_prefill_swaps = 512;
   std::filesystem::path expert_profile;  // routing counts [24][128] uint32: resident experts by use, else loop layers first  // re-encode the MXFP8 expert layers (20-23) as NVFP4 at load (lossy, half the bytes)

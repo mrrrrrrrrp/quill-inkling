@@ -1,5 +1,6 @@
 add_library(ingine_model STATIC
   weights.cpp
+  weight_source.cpp
   state.cpp
   decoder.cpp
   runtime.cpp

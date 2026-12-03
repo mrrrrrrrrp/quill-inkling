@@ -123,6 +123,10 @@ Buffers make_buffers(int m) {
   b.wts = zeros(s, DType::FP32, {m, TOP_K});
   b.act = zeros(s, DType::BF16, {m, TOP_K, INTER});
   b.ymoe = zeros(s, DType::FP32, {m * TOP_K, H});
+  b.xq = zeros(s, DType::I8, {m, H});
+  b.xs = zeros(s, DType::FP32, {m, H / 32});
+  b.aq = zeros(s, DType::I8, {m * TOP_K, INTER});
+  b.as = zeros(s, DType::FP32, {m * TOP_K, INTER / 32});
   b.xf = zeros(s, DType::BF16, {1, m, H});
   b.logits = zeros(s, DType::FP32, {m, UNPADDED_VOCAB});
   b.taps = zeros(s, DType::BF16, {m, NUM_TAPS, H});

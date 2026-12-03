@@ -2,6 +2,7 @@ add_library(ingine_kernels_prefill STATIC
   attention.cu
   moe.cu
   wgemm.cu
+  wgemm_xq.cu
   rows.cu
   gemm.cpp
 )

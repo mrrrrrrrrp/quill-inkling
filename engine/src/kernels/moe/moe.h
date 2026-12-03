@@ -10,9 +10,14 @@
 
 #include <cstdint>
 
+#include "kernels/moe/xq.h"
+
 namespace ingine::kernels::moe {
 
-enum class Format : int { NVFP4 = 0, MXFP8 = 1 };
+// Expert weight encodings: NVFP4 / MXFP8 checkpoint codes or planar ggml i-quants (xq.h). quill GSQ-RCO: a layer's
+// w13 and w2 may use different ggml types; the ggml types carry their scales inside the planes (no scale array, no
+// factor).
+using Format = XType;
 
 // moe_up: W13 GEMV of the selected experts + softcapped SwiGLU. x bf16 [M, H], idx int32 [M, 8],
 // out bf16 [M, 8, I]. NVFP4: w13 u8 [128, 2I, H/2], w13_scale e4m3 [128, 2I, H/16], w13_factor fp32 [128];
@@ -74,14 +79,24 @@ struct HybridArgs {
   const int* idx = nullptr;          // [M, 8]
   const float* wts = nullptr;        // [M, 8]
   const int* slot_map = nullptr;     // [128] -> pool slot or -1
-  Format fmt = Format::NVFP4;
-  const void* w13 = nullptr;         // pool arrays (indexed by slot)
+  Format t13 = Format::NVFP4, t2 = Format::NVFP4;  // w13 / w2 encodings (equal for NVFP4 / MXFP8)
+  // quill: expert slots are records anywhere in device memory: slot_ptr[slot] = record address; w13 codes at +0,
+  // the w13 scales / w2 codes / w2 scales at the offsets below. Null: per-array pools (w13 etc. indexed by slot).
+  const unsigned long long* slot_ptr = nullptr;
+  long long off13s = 0, off2 = 0, off2s = 0;
+  const void* w13 = nullptr;         // per-array pools (indexed by slot), when slot_ptr is null
   const void* w13_scale = nullptr;
   const float* w13_factor = nullptr;
   const void* w2 = nullptr;
   const void* w2_scale = nullptr;
   const float* w2_factor = nullptr;
   __nv_bfloat16* act = nullptr;      // [M, 8, I] scratch
+  // quill GSQ-RCO: int8 activations of the ggml experts' kernels: xq [M, H] + xs [M, H / 32], aq [M * 8, I] +
+  // as [M * 8, I / 32] (null: bf16-decode kernels)
+  std::int8_t* xq = nullptr;
+  float* xs = nullptr;
+  std::int8_t* aq = nullptr;
+  float* as = nullptr;
   float* y = nullptr;                // [M * 8, H] scratch: per-slot expert outputs
   HybridExchange ex;
   unsigned* ctl = nullptr;           // device [2]: seq, n of the current call
@@ -90,7 +105,6 @@ struct HybridArgs {
   float* out = nullptr;              // [M, H]
   float* conv_hist = nullptr;
   unsigned* route_counts = nullptr;  // [24][128] selection counts (profiling), or null
-  long long slot_stride = 0;         // bytes between slots when the pool is a shared region (0: per-array layout)
   unsigned char* assist = nullptr;   // quill: device [128] flags (written by dispatch), null: no GPU assist
   HostAssist host_up, host_down;     // quill: this layer's host w13 / w2 arrays (flags set by hybrid_moe)
   int visit = -1;                    // quill: visit index, written to the request header (pre-gating hints)
@@ -108,6 +122,14 @@ inline constexpr int VTRACE_INTS = 4 + 8 * 8;  // header (layer, n, M, visit) + 
 // dispatch (CPU tier request) -> moe_up / moe_down over resident experts -> join (wait for the CPU tier) ->
 // weighted sum + post-MLP conv. Same results as moe_up + moe_down for any residency.
 void hybrid_moe(const HybridArgs& a, cudaStream_t stream);
+
+// quill GSQ-RCO: rows x K bf16 -> int8 per 32 values (round to nearest, scale amax / 127) q [rows, K] + s [rows, K / 32]
+void quant_rows(const __nv_bfloat16* x, int rows, int K, std::int8_t* q, float* s, cudaStream_t stream);
+// moe_up / moe_down of ggml experts ([128] per-array pools) on int8 tensor cores, from quant_rows activations
+void moe_up_q8(const std::int8_t* xq, const float* xs, int M, const int* idx, const void* w13, Format fmt,
+               __nv_bfloat16* out, cudaStream_t stream);
+void moe_down_q8(const std::int8_t* aq, const float* as, int M, const int* idx, const float* wts, const void* w2,
+                 Format fmt, const float* conv_w, float* conv_state, float* out, float* conv_hist, cudaStream_t stream);
 // quill diagnostics: GPU-side join timing (report prints and resets the sums)
 void join_debug(bool enable, bool report);
 

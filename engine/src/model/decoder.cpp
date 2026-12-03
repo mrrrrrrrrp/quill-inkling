@@ -247,15 +247,15 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
     // quill: resident experts on the GPU, the others on the CPU tier, joined before the weighted sum
     {
       const ExpertStore& es = *w.experts;
-      const ExpertPool& P = es.pool(layer.experts.fmt);
+      const ExpertBytes eb = expert_bytes(layer.experts.fmt);
       moe::HybridArgs h;
       h.x = bf16m(b.xm), h.M = m, h.layer = l, h.visit = v;
       h.idx = static_cast<const int*>(b.idx.data), h.wts = f32p(b.wts);
       h.slot_map = es.slot_map(l);
-      h.fmt = layer.experts.fmt == ExpertFormat::NVFP4 ? moe::Format::NVFP4 : moe::Format::MXFP8;
-      h.w13 = P.w13p(), h.w13_scale = P.w13sp(), h.w13_factor = static_cast<const float*>(P.f13.p);
-      h.w2 = P.w2p(), h.w2_scale = P.w2sp(), h.w2_factor = static_cast<const float*>(P.f2.p);
-      h.slot_stride = P.stride;
+      h.t13 = layer.experts.fmt.w13, h.t2 = layer.experts.fmt.w2;
+      h.slot_ptr = es.slot_ptr();  // quill: slot records (w13 at +0)
+      h.off13s = (long long)eb.off13s(), h.off2 = (long long)eb.off2(), h.off2s = (long long)eb.off2s();
+      h.w13_factor = es.f13(), h.w2_factor = es.f2();
       if (assist_flags_ && layer.experts.fmt == ExpertFormat::NVFP4) {  // quill: GPU zero-copy assist
         ExpertStore& esm = const_cast<ExpertStore&>(es);
         const HostLayerExperts& hl = es.host(l);
@@ -267,6 +267,8 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
         if (!h.host_up.w || !h.host_up.fac) h.assist = nullptr;
       }
       h.act = bf16m(b.act), h.y = f32m(b.ymoe);
+      h.xq = static_cast<std::int8_t*>(b.xq.data), h.xs = static_cast<float*>(b.xs.data);
+      h.aq = static_cast<std::int8_t*>(b.aq.data), h.as = static_cast<float*>(b.as.data);
       h.ex = hx_, h.ctl = hctl_, h.route_counts = hroute_;
       h.vtrace = vtrace_ ? vtrace_ + std::size_t(v) * moe::VTRACE_INTS : nullptr;  // quill: routing records
       h.conv_w = f32p(layer.mlp_conv), h.conv_state = st.conv_mlp_at(v), h.out = f32m(b.y2);

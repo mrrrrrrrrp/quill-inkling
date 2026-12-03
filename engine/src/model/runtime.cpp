@@ -81,7 +81,8 @@ Runtime::Runtime(const RuntimeOptions& options) : options_(options) {
     CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, e ? std::size_t(std::atoi(e)) : std::size_t(256)));
   CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
   vram_phase("context");
-  weights_ = load_weights(options.model_dir, options.dense_fp8, stream_, options.mxfp8_as_nvfp4);
+  weights_ = options.gguf.empty() ? load_weights(options.model_dir, options.dense_fp8, stream_, options.mxfp8_as_nvfp4)
+                                  : load_weights_gguf(options.gguf, options.dense_fp8, stream_);
   vram_phase("weights");
   spdlog::info("vram breakdown: weights {:.0f} MiB", device_buffer_live_bytes() / 1048576.0);
   ablation_ = load_ablation(options.ablation);
@@ -106,8 +107,8 @@ void Runtime::init() {
   spdlog::info("loop passes: {}{} -> {} visits per token ({} full-attention, {} sliding); QUILL_PASSES sets it", passes(),
                passes() == TRAINED_PASSES ? " (as trained)" : " (checkpoint trained with 3)", num_visits(),
                num_full_visits(), num_sliding_visits());
-  state_ = make_state(options.max_ctx, options.kv_fp8, options.kv_q4, options.kv_q4 && options.shared_region &&
-                                                                         options.mxfp8_as_nvfp4);
+  // quill: the slot directory holds records of any format, so mixed-format layers share the region too
+  state_ = make_state(options.max_ctx, options.kv_fp8, options.kv_q4, options.kv_q4 && options.shared_region);
   const std::size_t b0 = device_buffer_live_bytes();
   decoder_ = std::make_unique<Decoder>(weights_, ablation_, state_, false);  // quill: no PDL before sm_90
   pos_ = DeviceBuffer(sizeof(std::int64_t));
@@ -498,12 +499,12 @@ bool Runtime::vram_shrink(std::size_t bytes) {
   if (!vmm_ || bytes == 0) return false;
   const std::size_t c = vmm_->chunk();
   ExpertStore& es = *weights_.experts;
-  const ExpertPool& P = es.pool(ExpertFormat::NVFP4);
   // the hole starts one chunk above the KV front; it may not reach the lent prefill scratch / staging slots
   const std::size_t kv_end = (std::size_t(kv_front_) * state_.full_stride() + 2 * c - 1) / c * c;
   const std::size_t lo = hole_lo_ < hole_hi_ ? hole_lo_ : kv_end;
-  const int top_slot = lent_first_ < lent_end_ ? lent_first_ : P.resident_slots();
-  const std::size_t limit = std::size_t(P.base - vmm_->base()) + std::size_t(top_slot) * std::size_t(P.stride);
+  const int top_slot = lent_first_ < lent_end_ ? lent_first_ : es.resident_slots();
+  const std::size_t top_off = top_slot < es.slots() ? es.slot_offset(top_slot) : es.region_bytes();
+  const std::size_t limit = std::size_t(es.region() - vmm_->base()) + top_off;
   const std::size_t from = std::max(hole_hi_, lo);
   const std::size_t hi = std::min(from + (bytes + c - 1) / c * c, limit / c * c);
   if (hi <= from) {

@@ -164,6 +164,8 @@ int main(int argc, char** argv) {
   bool skip_no_renorm = false;
   std::string profile_in, profile_out, draft_dir;
   ap.option("--draft-dir", "", "quill: DFlash2 drafter directory (with --spec)", &draft_dir);
+  std::string gguf;
+  ap.option("--gguf", "", "quill: load the weights from this GGUF (GSQ-RCO quants)", &gguf);
   ap.option("--expert-profile", "", "quill: resident experts by these routing counts", &profile_in);
   ap.option("--save-profile", "", "quill: write the decode routing counts of this run", &profile_out);
   ap.flag("--nvfp4-only", "quill: re-encode MXFP8 experts as NVFP4", &nv_only);
@@ -234,6 +236,8 @@ int main(int argc, char** argv) {
     options.skip_renorm = !skip_no_renorm;
     options.expert_profile = profile_in;
     options.draft_dir = draft_dir;
+    options.gguf = gguf;
+    if (!gguf.empty()) options.vision = false;
     auto gen = ingine::model::make_generator(options);
     const double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
     size_t free1 = 0;

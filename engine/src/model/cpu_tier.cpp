@@ -2,6 +2,8 @@
 // expert rows; values decoded as model.decode_experts (code x block scale x factor) in FP32.
 #include "model/cpu_tier.h"
 #include "kernels/moe/moe.h"
+#include "kernels/moe/xq_host.h"
+#include "model/cpu_xq.h"
 
 #include <spdlog/spdlog.h>
 
@@ -12,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -234,6 +237,123 @@ void dot_nvfp4_i8(const std::uint8_t* codes, const std::uint8_t* scales, float f
   for (int t = 0; t < T; ++t) out[t] *= factor;
 }
 
+// quill GSQ-RCO: one row of a planar ggml matrix (int8 weights per 32-column chunk, cpu_xq.h) with T int8 inputs
+template <kernels::moe::XType X, int K, int T>
+__forceinline void xq_dot_i8_t(const cpu_xq::Planes& rp, const XQ<K>* const* xq, float* out) {
+  const __m256i ones = _mm256_set1_epi16(1);
+  __m256 acc[T];
+  for (int t = 0; t < T; ++t) acc[t] = _mm256_setzero_ps();
+  for (int c = 0; c < K / 32; ++c) {
+    __m256 ws;
+    __m256i aw, sw;
+    cpu_xq::chunk<X>(rp, c, aw, sw, ws);
+    for (int t = 0; t < T; ++t) {
+      const __m256i x = _mm256_load_si256(reinterpret_cast<const __m256i*>(xq[t]->q + 32 * c));
+      const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(x, sw)), ones);
+      acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_mul_ps(ws, _mm256_set1_ps(xq[t]->s[c])), acc[t]);
+    }
+  }
+  for (int t = 0; t < T; ++t) out[t] = hsum(acc[t]);
+}
+template <kernels::moe::XType X, int K>
+void xq_dot_i8_x(const cpu_xq::Planes& rp, const XQ<K>* const* xq, int T, float* out) {
+  for (int t0 = 0; t0 < T; t0 += 4) {
+    const int n = std::min(4, T - t0);
+    switch (n) {
+      case 1: xq_dot_i8_t<X, K, 1>(rp, xq + t0, out + t0); break;
+      case 2: xq_dot_i8_t<X, K, 2>(rp, xq + t0, out + t0); break;
+      case 3: xq_dot_i8_t<X, K, 3>(rp, xq + t0, out + t0); break;
+      default: xq_dot_i8_t<X, K, 4>(rp, xq + t0, out + t0); break;
+    }
+  }
+}
+// row r of the planar [rows, K] matrix `mat` of type x
+template <int K>
+void dot_xq_i8(kernels::moe::XType x, const std::uint8_t* mat, int rows, int r, const XQ<K>* const* xq, int T, float* out) {
+  using kernels::moe::XType;
+  const cpu_xq::Planes rp = cpu_xq::row_planes(x, mat, rows, K, r);
+  switch (x) {
+    case XType::IQ1_S: xq_dot_i8_x<XType::IQ1_S, K>(rp, xq, T, out); return;
+    case XType::IQ2_XXS: xq_dot_i8_x<XType::IQ2_XXS, K>(rp, xq, T, out); return;
+    case XType::IQ2_XS: xq_dot_i8_x<XType::IQ2_XS, K>(rp, xq, T, out); return;
+    case XType::IQ2_S: xq_dot_i8_x<XType::IQ2_S, K>(rp, xq, T, out); return;
+    case XType::IQ3_XXS: xq_dot_i8_x<XType::IQ3_XXS, K>(rp, xq, T, out); return;
+    case XType::IQ3_S: xq_dot_i8_x<XType::IQ3_S, K>(rp, xq, T, out); return;
+    case XType::IQ4_NL: xq_dot_i8_x<XType::IQ4_NL, K>(rp, xq, T, out); return;
+    case XType::Q2_0: xq_dot_i8_x<XType::Q2_0, K>(rp, xq, T, out); return;
+    default: break;
+  }
+}
+// quill GSQ-RCO: the same planar chunks accumulated in F32 with fp32 activations (QUILL_CPU_FP32 for ggml
+// layers; the golden-vector dot tolerance is defined against this path). Weights are bit-exactly the numpy
+// reference dequant: w = sign(s) * a * ws per element, one fma per weight.
+template <kernels::moe::XType X, int K, int T>
+__forceinline void xq_dot_f32_t(const cpu_xq::Planes& rp, const float* const* xs, float* out) {
+  const __m256i ones8 = _mm256_set1_epi8(1);
+  const __m256i lane_sel[4] = {
+      _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1), _mm256_setr_epi32(2, 2, 2, 2, 3, 3, 3, 3),
+      _mm256_setr_epi32(4, 4, 4, 4, 5, 5, 5, 5), _mm256_setr_epi32(6, 6, 6, 6, 7, 7, 7, 7)};
+  __m256 acc[T];
+  for (int t = 0; t < T; ++t) acc[t] = _mm256_setzero_ps();
+  for (int c = 0; c < K / 32; ++c) {
+    __m256 ws;
+    __m256i aw, sw;
+    cpu_xq::chunk<X>(rp, c, aw, sw, ws);
+    const __m256i sgn = _mm256_sign_epi8(ones8, sw);  // -1 / 0 / +1: weight = sign(s) * a * ws
+    const __m128i s_lo = _mm256_castsi256_si128(sgn), s_hi = _mm256_extracti128_si256(sgn, 1);
+    const __m128i a_lo = _mm256_castsi256_si128(aw), a_hi = _mm256_extracti128_si256(aw, 1);
+    const __m256 w[4] = {
+        _mm256_mul_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s_lo)),
+                                    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(a_lo))),
+                      _mm256_permutevar8x32_ps(ws, lane_sel[0])),
+        _mm256_mul_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_unpackhi_epi64(s_lo, s_lo))),
+                                    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_unpackhi_epi64(a_lo, a_lo)))),
+                      _mm256_permutevar8x32_ps(ws, lane_sel[1])),
+        _mm256_mul_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s_hi)),
+                                    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(a_hi))),
+                      _mm256_permutevar8x32_ps(ws, lane_sel[2])),
+        _mm256_mul_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_unpackhi_epi64(s_hi, s_hi))),
+                                    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_unpackhi_epi64(a_hi, a_hi)))),
+                      _mm256_permutevar8x32_ps(ws, lane_sel[3]))};
+    for (int t = 0; t < T; ++t)
+      for (int k = 0; k < 4; ++k)
+        acc[t] = _mm256_fmadd_ps(w[k], _mm256_loadu_ps(xs[t] + 32 * c + 8 * k), acc[t]);
+  }
+  for (int t = 0; t < T; ++t) out[t] = hsum(acc[t]);
+}
+template <kernels::moe::XType X, int K>
+void xq_dot_f32_x(const cpu_xq::Planes& rp, const float* const* xs, int T, float* out) {
+  for (int t0 = 0; t0 < T; t0 += 4) {
+    const int n = std::min(4, T - t0);
+    switch (n) {
+      case 1: xq_dot_f32_t<X, K, 1>(rp, xs + t0, out + t0); break;
+      case 2: xq_dot_f32_t<X, K, 2>(rp, xs + t0, out + t0); break;
+      case 3: xq_dot_f32_t<X, K, 3>(rp, xs + t0, out + t0); break;
+      default: xq_dot_f32_t<X, K, 4>(rp, xs + t0, out + t0); break;
+    }
+  }
+}
+// row r of the planar [rows, K] matrix `mat` of type x, fp32 activations
+template <int K>
+void dot_xq_f32(kernels::moe::XType x, const std::uint8_t* mat, int rows, int r, const float* const* xs, int T,
+                float* out) {
+  using kernels::moe::XType;
+  const cpu_xq::Planes rp = cpu_xq::row_planes(x, mat, rows, K, r);
+  switch (x) {
+    case XType::IQ1_S: xq_dot_f32_x<XType::IQ1_S, K>(rp, xs, T, out); return;
+    case XType::IQ2_XXS: xq_dot_f32_x<XType::IQ2_XXS, K>(rp, xs, T, out); return;
+    case XType::IQ2_XS: xq_dot_f32_x<XType::IQ2_XS, K>(rp, xs, T, out); return;
+    case XType::IQ2_S: xq_dot_f32_x<XType::IQ2_S, K>(rp, xs, T, out); return;
+    case XType::IQ3_XXS: xq_dot_f32_x<XType::IQ3_XXS, K>(rp, xs, T, out); return;
+    case XType::IQ3_S: xq_dot_f32_x<XType::IQ3_S, K>(rp, xs, T, out); return;
+    case XType::IQ4_NL: xq_dot_f32_x<XType::IQ4_NL, K>(rp, xs, T, out); return;
+    case XType::Q2_0: xq_dot_f32_x<XType::Q2_0, K>(rp, xs, T, out); return;
+    default: break;
+  }
+}
+// non-temporal prefetch of rows [r, r + n) of a planar matrix (every plane's part)
+inline void nt_stream_xq(kernels::moe::XType x, const std::uint8_t* mat, int rows, int cols, int r, int n);
+
 inline float act_fn(float g, float u) {  // bf16 inputs; softcap(g,4) sigmoid(g) softcap(u,25)
   const float a = std::tanh(g / 4.f) * 4.f * (1.f / (1.f + std::exp(-g))) * (std::tanh(u / 25.f) * 25.f);
   return bf16r(a);
@@ -247,7 +367,14 @@ inline float act_fn(float g, float u) {  // bf16 inputs; softcap(g,4) sigmoid(g)
 // plain loads) while the stream itself stays at full DRAM rate. QUILL_NT_STREAM=0 disables.
 __forceinline void nt_stream(const void* p, std::size_t bytes) {
   const char* q = static_cast<const char*>(p);
-  for (std::size_t o = 0; o != bytes; o += 64) _mm_prefetch(q + o, _MM_HINT_NTA);
+  for (std::size_t o = 0; o < bytes; o += 64) _mm_prefetch(q + o, _MM_HINT_NTA);
+}
+inline void nt_stream_xq(kernels::moe::XType x, const std::uint8_t* mat, int rows, int cols, int r, int n) {
+  const kernels::moe::XPlanes P = kernels::moe::planes(x);
+  const std::size_t nb = std::size_t(cols / P.qb);
+  nt_stream(mat + std::size_t(r) * nb * 2, std::size_t(n) * nb * 2);
+  for (int k = 0; k < P.n; ++k)
+    nt_stream(mat + kernels::moe::plane_offset(x, rows, cols, k) + std::size_t(r) * nb * P.pb[k], std::size_t(n) * nb * P.pb[k]);
 }
 
 struct Unique {
@@ -270,6 +397,49 @@ CpuTierStats cpu_tier_stats() {
               s.uniques = g_tier->uniques_.load();
   return s;
 }
+float cpu_tier_xq_row_dot(int xtype, const std::uint8_t* mat, int rows, int cols, int r, const float* x) {
+  float out = 0.f;
+  auto run = [&](auto kk) {
+    constexpr int K = decltype(kk)::value;
+    auto* q = static_cast<XQ<K>*>(_mm_malloc(sizeof(XQ<K>), 32));
+    for (int b = 0; b < K / 32; ++b) quant32(x + 32 * b, q->q + 32 * b, &q->s[b]);
+    const XQ<K>* qs[1] = {q};
+    dot_xq_i8<K>(kernels::moe::XType(xtype), mat, rows, r, qs, 1, &out);
+    _mm_free(q);
+  };
+  if (cols == HIDDEN) run(std::integral_constant<int, HIDDEN>{});
+  else if (cols == INTER) run(std::integral_constant<int, INTER>{});
+  else if (cols == 256) run(std::integral_constant<int, 256>{});  // quill GSQ-RCO golden vectors
+  return out;
+}
+
+float cpu_tier_xq_row_dot_f32(int xtype, const std::uint8_t* mat, int rows, int cols, int r, const float* x) {
+  float out = 0.f;
+  const float* xs[1] = {x};
+  auto run = [&](auto kk) {
+    constexpr int K = decltype(kk)::value;
+    dot_xq_f32<K>(kernels::moe::XType(xtype), mat, rows, r, xs, 1, &out);
+  };
+  if (cols == HIDDEN) run(std::integral_constant<int, HIDDEN>{});
+  else if (cols == INTER) run(std::integral_constant<int, INTER>{});
+  else if (cols == 256) run(std::integral_constant<int, 256>{});
+  return out;
+}
+
+void cpu_tier_xq_matrix_dot(int xtype, const std::uint8_t* mat, int rows, int cols, const float* x, float* out) {
+  auto run = [&](auto kk) {
+    constexpr int K = decltype(kk)::value;
+    auto* q = static_cast<XQ<K>*>(_mm_malloc(sizeof(XQ<K>), 32));
+    for (int b = 0; b < K / 32; ++b) quant32(x + 32 * b, q->q + 32 * b, &q->s[b]);
+    const XQ<K>* qs[1] = {q};
+    for (int r = 0; r < rows; ++r) dot_xq_i8<K>(kernels::moe::XType(xtype), mat, rows, r, qs, 1, out + r);
+    _mm_free(q);
+  };
+  if (cols == HIDDEN) run(std::integral_constant<int, HIDDEN>{});
+  else if (cols == INTER) run(std::integral_constant<int, INTER>{});
+  else if (cols == 256) run(std::integral_constant<int, 256>{});
+}
+
 void cpu_tier_reset_stats() {
   if (g_tier) g_tier->calls_ = 0, g_tier->entries_ = 0, g_tier->busy_ns_ = 0, g_tier->uniques_ = 0;
 }
@@ -462,6 +632,7 @@ void CpuTier::run_request(int id, const CpuRequest& rq) {
   const bool keep_l3 = !nt_stream_ || (visit >= 0 && is_loop_layer(layer) && visit_at(visit).pass < 3);
   const HostLayerExperts& h = store_.host(layer);
   const bool nv = h.fmt == ExpertFormat::NVFP4;
+  const bool gg = h.fmt.ggml();  // quill GSQ-RCO: planar ggml experts (int8 dot; fp32 under QUILL_CPU_FP32)
   const ExpertBytes eb = expert_bytes(h.fmt);
   // group the entries by expert (same order on every thread)
   Unique uq[CPU_MAX_ENTRIES];
@@ -477,7 +648,7 @@ void CpuTier::run_request(int id, const CpuRequest& rq) {
   }
   if (id == 0) next1_.store(0, std::memory_order_relaxed), next2_.store(0, std::memory_order_relaxed);
   // phase 0: inputs to fp32 (and, on the int8 path, to int8 per 32 values)
-  const bool i8 = int8_ && nv;
+  const bool i8 = int8_ && (nv || gg);  // quill GSQ-RCO: ggml layers also have an fp32 dot (QUILL_CPU_FP32)
   for (int i = id; i < M * HIDDEN / 8; i += nthreads_) {
     const int m = i / (HIDDEN / 8), c = (i % (HIDDEN / 8)) * 8;
     const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&rq.x[m][c]));
@@ -513,7 +684,10 @@ void CpuTier::run_request(int id, const CpuRequest& rq) {
       const int i = it % INTER;
       const auto* codes = reinterpret_cast<const std::uint8_t*>(h.expert_w13(q.expert));
       const auto* scales = reinterpret_cast<const std::uint8_t*>(h.expert_w13s(q.expert));
-      if (!keep_l3) nt_stream(codes + (2 * i) * crow, 2 * crow);
+      if (!keep_l3) {
+        if (gg) nt_stream_xq(h.fmt.w13, codes, 2 * INTER, HIDDEN, 2 * i, 2);
+        else nt_stream(codes + (2 * i) * crow, 2 * crow);
+      }
       const float* xs[8];
       for (int t = 0; t < q.n; ++t) xs[t] = &xf_[std::size_t(q.token[t]) * HIDDEN];
       float g[8], u[8];
@@ -522,8 +696,16 @@ void CpuTier::run_request(int id, const CpuRequest& rq) {
         const auto* xqa = reinterpret_cast<const XQ<HIDDEN>*>(xq_.data());
         const XQ<HIDDEN>* xq[8];
         for (int t = 0; t < q.n; ++t) xq[t] = &xqa[q.token[t]];
-        dot_nvfp4_i8<HIDDEN>(codes + (2 * i) * crow, scales + (2 * i) * srow, f, xq, q.n, g);
-        dot_nvfp4_i8<HIDDEN>(codes + (2 * i + 1) * crow, scales + (2 * i + 1) * srow, f, xq, q.n, u);
+        if (gg) {
+          dot_xq_i8<HIDDEN>(h.fmt.w13, codes, 2 * INTER, 2 * i, xq, q.n, g);
+          dot_xq_i8<HIDDEN>(h.fmt.w13, codes, 2 * INTER, 2 * i + 1, xq, q.n, u);
+        } else {
+          dot_nvfp4_i8<HIDDEN>(codes + (2 * i) * crow, scales + (2 * i) * srow, f, xq, q.n, g);
+          dot_nvfp4_i8<HIDDEN>(codes + (2 * i + 1) * crow, scales + (2 * i + 1) * srow, f, xq, q.n, u);
+        }
+      } else if (gg) {
+        dot_xq_f32<HIDDEN>(h.fmt.w13, codes, 2 * INTER, 2 * i, xs, q.n, g);
+        dot_xq_f32<HIDDEN>(h.fmt.w13, codes, 2 * INTER, 2 * i + 1, xs, q.n, u);
       } else if (nv) {
         dot_nvfp4<HIDDEN>(codes + (2 * i) * crow, scales + (2 * i) * srow, f, xs, q.n, g);
         dot_nvfp4<HIDDEN>(codes + (2 * i + 1) * crow, scales + (2 * i + 1) * srow, f, xs, q.n, u);
@@ -566,7 +748,10 @@ void CpuTier::run_request(int id, const CpuRequest& rq) {
       const int r = it % HIDDEN;
       const auto* codes = reinterpret_cast<const std::uint8_t*>(h.expert_w2(q.expert));
       const auto* scales = reinterpret_cast<const std::uint8_t*>(h.expert_w2s(q.expert));
-      if (!keep_l3) nt_stream(codes + r * crow, crow);
+      if (!keep_l3) {
+        if (gg) nt_stream_xq(h.fmt.w2, codes, HIDDEN, INTER, r, 1);
+        else nt_stream(codes + r * crow, crow);
+      }
       const float* xs[8];
       for (int t = 0; t < q.n; ++t) xs[t] = &act_[std::size_t(q.entry[t]) * INTER];
       float y[8];
@@ -574,8 +759,10 @@ void CpuTier::run_request(int id, const CpuRequest& rq) {
         const auto* aqa = reinterpret_cast<const XQ<INTER>*>(actq_.data());
         const XQ<INTER>* aq[8];
         for (int t = 0; t < q.n; ++t) aq[t] = &aqa[q.entry[t]];
-        dot_nvfp4_i8<INTER>(codes + r * crow, scales + r * srow, h.f2[q.expert], aq, q.n, y);
-      } else if (nv) dot_nvfp4<INTER>(codes + r * crow, scales + r * srow, h.f2[q.expert], xs, q.n, y);
+        if (gg) dot_xq_i8<INTER>(h.fmt.w2, codes, HIDDEN, r, aq, q.n, y);
+        else dot_nvfp4_i8<INTER>(codes + r * crow, scales + r * srow, h.f2[q.expert], aq, q.n, y);
+      } else if (gg) dot_xq_f32<INTER>(h.fmt.w2, codes, HIDDEN, r, xs, q.n, y);
+      else if (nv) dot_nvfp4<INTER>(codes + r * crow, scales + r * srow, h.f2[q.expert], xs, q.n, y);
       else dot_mxfp8<INTER>(codes + r * crow, scales + r * srow, 1.f, xs, q.n, y);
       for (int t = 0; t < q.n; ++t) rs.y[q.entry[t]][r] = bf16r(y[t]);
     }
@@ -612,6 +799,25 @@ void CpuTier::compute_expert(int layer, int expert, const std::uint16_t* x, floa
   for (int c = 0; c < HIDDEN; ++c) {
     const std::uint32_t w = std::uint32_t(x[c]) << 16;
     std::memcpy(&xf[c], &w, 4);
+  }
+  if (h.fmt.ggml()) {  // quill GSQ-RCO: reference path (host decode, fp32 sums)
+    namespace xh = kernels::moe::xq_host;
+    const auto* m13 = reinterpret_cast<const std::uint8_t*>(h.expert_w13(expert));
+    const auto* m2 = reinterpret_cast<const std::uint8_t*>(h.expert_w2(expert));
+    float wv[32];
+    auto row_dot = [&](kernels::moe::XType t, const std::uint8_t* m, int rows, int cols, int r, const float* v) {
+      float s = 0.f;
+      for (int c = 0; c < cols / 32; ++c) {
+        xh::decode_chunk(t, m, rows, cols, r, c, wv);
+        for (int k = 0; k < 32; ++k) s += bf16r(wv[k]) * v[32 * c + k];
+      }
+      return s;
+    };
+    for (int i = 0; i < INTER; ++i)
+      act[i] = act_fn(bf16r(row_dot(h.fmt.w13, m13, 2 * INTER, HIDDEN, 2 * i, xf.data())),
+                      bf16r(row_dot(h.fmt.w13, m13, 2 * INTER, HIDDEN, 2 * i + 1, xf.data())));
+    for (int r = 0; r < HIDDEN; ++r) y[r] = bf16r(row_dot(h.fmt.w2, m2, HIDDEN, INTER, r, act.data()));
+    return;
   }
   const float* xs[1] = {xf.data()};
   const auto* c13 = reinterpret_cast<const std::uint8_t*>(h.expert_w13(expert));

@@ -121,8 +121,10 @@ int main(int argc, char** argv) {
   bool no_kv_q4 = false, keep_mxfp8 = false, no_adapt = false;
   double skip_cold = 0;
   bool skip_no_renorm = false;
-  std::string draft_dir, ui_file;
+  std::string draft_dir, ui_file, gguf;
   ap.option("--draft-dir", "", "quill: DFlash2 drafter directory (with --spec)", &draft_dir);
+  ap.option("--gguf", "", "quill: load the weights from this GGUF (GSQ-RCO quants); --model-dir keeps the tokenizer",
+            &gguf);
   ap.option("--ui", "", "quill: HTML page served at / (the chat app)", &ui_file);
   ap.option("--vram-cap-gib", "", "quill: total device memory in use (every process) is kept below this", &vram_cap);
   ap.option("--vram-reserve-mib", "", "quill: device memory kept free after the expert pools", &vram_reserve);
@@ -197,6 +199,11 @@ int main(int argc, char** argv) {
       options.skip_cold = float(skip_cold);
       options.skip_renorm = !skip_no_renorm;
       options.draft_dir = draft_dir;
+      options.gguf = gguf;
+      if (!gguf.empty() && options.vision) {  // quill GSQ-RCO: the GGUF holds the text model only
+        log.warn("--gguf: the GGUF has no vision tower; images are disabled");
+        options.vision = false;
+      }
       generator = ingine::model::make_generator(options);
 #else
       log.critical("--engine: this ingine-serve was built without ingine_model (src/model)");

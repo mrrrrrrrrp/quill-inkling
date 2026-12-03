@@ -51,6 +51,14 @@ struct CpuTierStats {
 };
 CpuTierStats cpu_tier_stats();
 void cpu_tier_reset_stats();
+// quill GSQ-RCO check: the tier's int8 dot of row r of a planar ggml matrix [rows, cols] (x quantised per 32 as the
+// tier does); cols is 2304, 1152 or 256 (the golden vectors).
+float cpu_tier_xq_row_dot(int xtype, const std::uint8_t* mat, int rows, int cols, int r, const float* x);
+// every row (out[rows]), x quantised once
+void cpu_tier_xq_matrix_dot(int xtype, const std::uint8_t* mat, int rows, int cols, const float* x, float* out);
+// the tier's fp32 dot (cpu_xq.h chunks accumulated in F32, no activation quantisation; the QUILL_CPU_FP32
+// ggml path and the golden-vector tolerance are defined against it)
+float cpu_tier_xq_row_dot_f32(int xtype, const std::uint8_t* mat, int rows, int cols, int r, const float* x);
 
 class CpuTier {
  public:

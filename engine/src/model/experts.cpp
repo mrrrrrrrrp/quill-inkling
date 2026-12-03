@@ -2,11 +2,14 @@
 #include "model/experts.h"
 
 #include "core/device.h"
+#include "core/gguf.h"
 #include "core/safetensors.h"
+#include "kernels/moe/xq.h"
 
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
@@ -18,7 +21,10 @@ namespace ingine::model {
 ExpertBytes expert_bytes(ExpertFormat fmt) {
   ExpertBytes b;
   const std::size_t r13 = 2 * INTER, r2 = HIDDEN;
-  if (fmt == ExpertFormat::NVFP4) {
+  if (fmt.ggml()) {  // planar ggml blocks (kernels/moe/xq.h), scales inside
+    b.w13 = kernels::moe::matrix_bytes(fmt.w13, int(r13), HIDDEN);
+    b.w2 = kernels::moe::matrix_bytes(fmt.w2, int(r2), INTER);
+  } else if (fmt == ExpertFormat::NVFP4) {
     b.w13 = r13 * HIDDEN / 2, b.w13s = r13 * HIDDEN / 16;
     b.w2 = r2 * INTER / 2, b.w2s = r2 * INTER / 16;
   } else {
@@ -233,121 +239,184 @@ void ExpertStore::load_host(const std::filesystem::path& model_dir, const std::a
                read_s, pinned ? "pinned" : "NOT pinned", region_.register_seconds());
 }
 
+// quill GSQ-RCO: the GGUF's expert tensors, one (layer, matrix) at a time: raw ggml rows of expert e are
+// [rows][cols / QB blocks]; each expert is repacked into planes (w13 rows interleaved: gate i -> 2i, up i -> 2i + 1).
+void ExpertStore::load_host_gguf(const GgufFile& gguf, const std::array<ExpertFormat, LAYERS>& formats) {
+  namespace xm = kernels::moe;
+  const auto t0 = std::chrono::steady_clock::now();
+  formats_ = formats;
+  host_bytes_ = 0;
+  for (int l = 0; l < LAYERS; ++l) {
+    if (!formats_[l].ggml()) throw std::runtime_error("experts: GGUF layers need ggml formats");
+    host_bytes_ += expert_bytes(formats_[l]).total() * EXPERTS;
+  }
+  region_ = HostRegion(host_bytes_);
+  std::byte* p = region_.data();
+  struct Job {
+    const GgufTensor* t;
+    xm::XType x;
+    int rows, cols, expert;
+    bool w13;
+    std::byte* dst;
+  };
+  std::vector<Job> jobs;
+  for (int l = 0; l < LAYERS; ++l) {
+    HostLayerExperts& h = host_[l];
+    h.fmt = formats_[l];
+    h.f13.fill(1.f), h.f2.fill(1.f);
+    const ExpertBytes eb = expert_bytes(h.fmt);
+    const std::string b = "blk." + std::to_string(l) + ".";
+    const GgufTensor& up = gguf.at(b + "ffn_gate_up_exps.weight");
+    const GgufTensor& down = gguf.at(b + "ffn_down_exps.weight");
+    if (up.ne.size() != 3 || up.ne[0] != HIDDEN || up.ne[1] != 2 * INTER || up.ne[2] != EXPERTS || up.bytes != eb.w13 * EXPERTS)
+      throw std::runtime_error("experts: " + up.name + " does not have the expected shape / size");
+    if (down.ne.size() != 3 || down.ne[0] != INTER || down.ne[1] != HIDDEN || down.ne[2] != EXPERTS ||
+        down.bytes != eb.w2 * EXPERTS)
+      throw std::runtime_error("experts: " + down.name + " does not have the expected shape / size");
+    h.w13 = p, p += eb.w13 * EXPERTS;
+    h.w2 = p, p += eb.w2 * EXPERTS;
+    h.w13s = h.w2s = nullptr;
+    for (int e = 0; e < EXPERTS; ++e) {
+      jobs.push_back({&up, h.fmt.w13, 2 * INTER, HIDDEN, e, true, h.w13 + std::size_t(e) * eb.w13});
+      jobs.push_back({&down, h.fmt.w2, HIDDEN, INTER, e, false, h.w2 + std::size_t(e) * eb.w2});
+    }
+  }
+  std::atomic<std::size_t> next{0};
+  std::vector<std::thread> th;
+  for (int t = 0; t < 8; ++t)
+    th.emplace_back([&] {
+      std::vector<std::uint8_t> raw;
+      for (std::size_t j; (j = next.fetch_add(1)) < jobs.size();) {
+        const Job& jb = jobs[j];
+        const std::size_t mb = xm::matrix_bytes(jb.x, jb.rows, jb.cols);
+        raw.resize(mb);
+        gguf.read_range(jb.t->offset + std::size_t(jb.expert) * mb, mb, raw.data());
+        auto* out = reinterpret_cast<std::uint8_t*>(jb.dst);
+        if (jb.w13) {
+          const int I = jb.rows / 2;
+          xm::repack_planar(jb.x, raw.data(), jb.rows, jb.cols, out, [I](int r) { return r % 2 ? I + r / 2 : r / 2; });
+        } else {
+          xm::repack_planar(jb.x, raw.data(), jb.rows, jb.cols, out, [](int r) { return r; });
+        }
+      }
+    });
+  for (auto& t : th) t.join();
+  const double read_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  const bool pinned = region_.register_with_cuda();
+  spdlog::info("experts: {:.2f} GiB of GGUF experts in host memory ({:.1f} s read + repack, {} in {:.1f} s)",
+               host_bytes_ / double(1ull << 30), read_s, pinned ? "pinned" : "NOT pinned", region_.register_seconds());
+}
+
 std::vector<ExpertStore::Pair> ExpertStore::default_priority(const std::array<ExpertFormat, LAYERS>& formats) {
   std::vector<Pair> out;
-  // loop layers (three visits per token) first, NVFP4 before MXFP8, then the rest by layer
+  // loop layers (three visits per token) first, MXFP8 after the others, then the rest by layer
   for (int pass = 0; pass < 4; ++pass)
     for (int l = 0; l < LAYERS; ++l) {
-      const bool loop = is_loop_layer(l), nv = formats[l] == ExpertFormat::NVFP4;
-      const int cls = loop ? (nv ? 0 : 1) : (nv ? 2 : 3);
+      const bool loop = is_loop_layer(l), mx = formats[l] == ExpertFormat::MXFP8;
+      const int cls = loop ? (mx ? 1 : 0) : (mx ? 3 : 2);
       if (cls != pass) continue;
       for (int e = 0; e < EXPERTS; ++e) out.push_back({l, e});
     }
   return out;
 }
 
-void ExpertStore::build_pools(std::size_t budget_bytes, int staging, std::vector<Pair> priority, cudaStream_t stream) {
+namespace {
+constexpr std::size_t kSlotAlign = 256;
+std::size_t record_bytes(ExpertFormat f) { return (expert_bytes(f).total() + kSlotAlign - 1) / kSlotAlign * kSlotAlign; }
+}  // namespace
+
+// Slot directory over [region, region + bytes): the staging slots (largest record) at the top, below them one
+// record per expert in priority order going down while room is left (a record that does not fit is skipped: a
+// smaller format's may). Ids are then assigned in address order.
+void ExpertStore::layout(char* region, std::size_t bytes, std::size_t kv_max, int staging, std::vector<Pair> priority,
+                         cudaStream_t stream) {
   if (priority.empty()) priority = default_priority(formats_);
-  for (auto& row : host_map_) row.fill(-1);
-  // greedy fill by priority within the byte budget
-  std::array<int, 2> resident{0, 0};
-  std::vector<std::pair<Pair, int>> placed;
-  std::size_t used = 0;
-  std::array<bool, 2> has_fmt{false, false};
-  for (int l = 0; l < LAYERS; ++l) has_fmt[int(formats_[l])] = true;
-  std::size_t staging_bytes = 0;
-  for (int f = 0; f < 2; ++f)
-    if (has_fmt[f]) staging_bytes += std::size_t(staging) * expert_bytes(ExpertFormat(f)).total();
+  region_base_ = region;
+  region_bytes_ = bytes;
+  staging_ = staging;
+  std::size_t max_rec = 0;
+  for (int l = 0; l < LAYERS; ++l) max_rec = std::max(max_rec, record_bytes(formats_[l]));
+  const std::size_t top = bytes / kSlotAlign * kSlotAlign;
+  if (std::size_t(staging) * max_rec > top) throw std::runtime_error("experts: the region cannot hold the staging slots");
+  const std::size_t stage_lo = top - std::size_t(staging) * max_rec;
+  if (stage_lo < kv_max)
+    throw std::runtime_error("experts: the shared region cannot hold the KV cache of max_ctx and the staging slots");
+  struct Placed {
+    Pair pr;
+    std::size_t off, size;
+  };
+  std::vector<Placed> placed;
+  std::size_t cur = stage_lo;
   for (const Pair& pr : priority) {
-    const ExpertFormat f = formats_[pr.layer];
-    const std::size_t b = expert_bytes(f).total();
-    if (used + b + staging_bytes > budget_bytes) continue;  // smaller formats may still fit
-    used += b;
-    host_map_[pr.layer][pr.expert] = resident[int(f)]++;
-    placed.push_back({pr, host_map_[pr.layer][pr.expert]});
+    const std::size_t r = record_bytes(formats_[pr.layer]);
+    if (r > cur) continue;
+    cur -= r;
+    placed.push_back({pr, cur, r});
   }
-  for (int f = 0; f < 2; ++f) {
-    ExpertPool& P = pools_[f];
-    P.fmt = ExpertFormat(f);
-    P.staging = has_fmt[f] ? staging : 0;
-    P.slots = resident[f] + P.staging;
-    const ExpertBytes eb = expert_bytes(P.fmt);
-    const std::size_t n = std::max(P.slots, 1);
-    P.w13 = DeviceBuffer(n * eb.w13);
-    P.w13s = DeviceBuffer(n * eb.w13s);
-    P.w2 = DeviceBuffer(n * eb.w2);
-    P.w2s = DeviceBuffer(n * eb.w2s);
-    P.f13 = DeviceBuffer(n * 4);
-    P.f2 = DeviceBuffer(n * 4);
+  std::reverse(placed.begin(), placed.end());  // ascending addresses
+  const int n = int(placed.size());
+  slot_off_.assign(std::size_t(n + staging), 0);
+  slot_size_.assign(slot_off_.size(), 0);
+  slot_key_.assign(slot_off_.size(), -1);
+  owners_.assign(slot_off_.size(), -1);
+  for (auto& row : host_map_) row.fill(-1);
+  for (int s = 0; s < n; ++s) {
+    slot_off_[std::size_t(s)] = placed[std::size_t(s)].off, slot_size_[std::size_t(s)] = placed[std::size_t(s)].size;
+    slot_key_[std::size_t(s)] = formats_[placed[std::size_t(s)].pr.layer].key();
   }
-  for (const auto& [pr, slot] : placed) upload(pr.layer, pr.expert, slot, stream);
-  for (int f = 0; f < 2; ++f) owners_[f].assign(std::size_t(std::max(pools_[f].slots, 1)), -1);
-  for (const auto& [pr, slot] : placed) owners_[int(formats_[pr.layer])][slot] = pr.layer * EXPERTS + pr.expert;
+  for (int k = 0; k < staging; ++k)
+    slot_off_[std::size_t(n + k)] = stage_lo + std::size_t(k) * max_rec, slot_size_[std::size_t(n + k)] = max_rec;
+  const std::size_t ns = std::max<std::size_t>(slot_off_.size(), 1);
+  std::vector<unsigned long long> ptrs(ns, 0);
+  for (std::size_t s = 0; s < slot_off_.size(); ++s) ptrs[s] = reinterpret_cast<unsigned long long>(region + slot_off_[s]);
+  slot_ptr_ = DeviceBuffer(ns * sizeof(unsigned long long));
+  CUDA_CHECK(cudaMemcpy(slot_ptr_.p, ptrs.data(), ns * sizeof(unsigned long long), cudaMemcpyHostToDevice));
+  f13_ = DeviceBuffer(ns * 4), f2_ = DeviceBuffer(ns * 4);
+  f13_.fill(0), f2_.fill(0);
   if (!ring_) CUDA_CHECK(cudaMallocHost(&ring_, 4096 * sizeof(std::int32_t)));
   slot_map_ = DeviceBuffer(sizeof(std::int32_t) * LAYERS * EXPERTS);
+  for (int s = 0; s < n; ++s) {
+    const Pair& pr = placed[std::size_t(s)].pr;
+    host_map_[pr.layer][pr.expert] = s;
+    owners_[std::size_t(s)] = pr.layer * EXPERTS + pr.expert;
+    upload(pr.layer, pr.expert, s, stream);
+  }
   CUDA_CHECK(cudaMemcpyAsync(slot_map_.p, host_map_.data(), slot_map_.bytes, cudaMemcpyHostToDevice, stream));
   CUDA_CHECK(cudaStreamSynchronize(stream));
-  spdlog::info("experts: {} resident on the GPU ({:.2f} GiB; NVFP4 {} + MXFP8 {} slots, {} staging each), {} on the CPU",
-               resident[0] + resident[1], used / double(1ull << 30), resident[0], resident[1], staging,
-               LAYERS * EXPERTS - resident[0] - resident[1]);
+  std::size_t used = 0;
+  for (int s = 0; s < n; ++s) used += slot_size_[std::size_t(s)];
+  spdlog::info("experts: {} resident on the GPU ({:.2f} GiB of {:.2f} GiB, {} staging slots of {:.2f} MiB), {} on the CPU",
+               n, used / double(1ull << 30), bytes / double(1ull << 30), staging, max_rec / 1048576.0,
+               LAYERS * EXPERTS - n);
+}
+
+void ExpertStore::build_pools(std::size_t budget_bytes, int staging, std::vector<Pair> priority, cudaStream_t stream) {
+  shared_ = false;
+  own_region_ = DeviceBuffer(std::max<std::size_t>(budget_bytes, kSlotAlign));
+  layout(static_cast<char*>(own_region_.p), budget_bytes, 0, staging, std::move(priority), stream);
 }
 
 void ExpertStore::build_pools_shared(char* region, std::size_t bytes, std::size_t kv_max, int staging,
                                      std::vector<Pair> priority, cudaStream_t stream) {
-  for (int l = 0; l < LAYERS; ++l)
-    if (formats_[l] != ExpertFormat::NVFP4) throw std::runtime_error("experts: a shared region needs NVFP4 experts only");
-  if (priority.empty()) priority = default_priority(formats_);
-  dev_region_ = region;
-  dev_region_bytes_ = bytes;
-  ExpertPool& P = pools_[int(ExpertFormat::NVFP4)];
-  const ExpertBytes eb = expert_bytes(ExpertFormat::NVFP4);
-  P.fmt = ExpertFormat::NVFP4;
-  P.stride = (long long)((eb.total() + 255) / 256 * 256);
-  P.off13s = eb.w13, P.off2 = eb.w13 + eb.w13s, P.off2s = eb.w13 + eb.w13s + eb.w2;
-  P.slots = int(bytes / std::size_t(P.stride));
-  P.staging = staging;
-  // slot records start 256-byte aligned (the budget is not a multiple of the stride)
-  P.base = region + ((bytes - std::size_t(P.slots) * std::size_t(P.stride)) & ~std::size_t(255));
-  // the staging slots (top of the region) must stay above the largest KV front
-  if (P.base + std::size_t(P.slots - staging) * std::size_t(P.stride) < region + kv_max)
-    throw std::runtime_error("experts: the shared region cannot hold the KV cache of max_ctx and the staging slots");
-  P.f13 = DeviceBuffer(std::size_t(P.slots) * 4);
-  P.f2 = DeviceBuffer(std::size_t(P.slots) * 4);
-  pools_[int(ExpertFormat::MXFP8)] = ExpertPool{};
-  pools_[int(ExpertFormat::MXFP8)].fmt = ExpertFormat::MXFP8;
-  for (auto& row : host_map_) row.fill(-1);
-  owners_[0].assign(std::size_t(P.slots), -1);
-  owners_[1].assign(1, -1);
-  int n = 0;
-  for (const Pair& pr : priority) {
-    if (n >= P.resident_slots()) break;
-    host_map_[pr.layer][pr.expert] = n;
-    owners_[0][n] = pr.layer * EXPERTS + pr.expert;
-    upload(pr.layer, pr.expert, n, stream);
-    ++n;
-  }
-  slot_map_ = DeviceBuffer(sizeof(std::int32_t) * LAYERS * EXPERTS);
-  CUDA_CHECK(cudaMemcpyAsync(slot_map_.p, host_map_.data(), slot_map_.bytes, cudaMemcpyHostToDevice, stream));
-  if (!ring_) CUDA_CHECK(cudaMallocHost(&ring_, 4096 * sizeof(std::int32_t)));
-  CUDA_CHECK(cudaStreamSynchronize(stream));
-  spdlog::info("experts: shared KV/expert region {:.2f} GiB: {} slots ({} staging), {} resident, KV up to {:.2f} GiB",
-               bytes / double(1ull << 30), P.slots, staging, n, kv_max / double(1ull << 30));
+  shared_ = true;
+  layout(region, bytes, kv_max, staging, std::move(priority), stream);
+  spdlog::info("experts: shared KV/expert region {:.2f} GiB, KV up to {:.2f} GiB", bytes / double(1ull << 30),
+               kv_max / double(1ull << 30));
 }
 
 int ExpertStore::first_usable(std::size_t front_bytes) const {
-  const ExpertPool& P = pools_[int(ExpertFormat::NVFP4)];
-  if (!dev_region_ || P.stride == 0) return 0;
-  const char* front = dev_region_ + front_bytes;
-  if (P.base >= front) return 0;
-  return int((front - P.base + P.stride - 1) / P.stride);
+  if (!shared_) return 0;
+  // slot offsets ascend with the id
+  const auto it = std::lower_bound(slot_off_.begin(), slot_off_.end(), front_bytes);
+  return int(it - slot_off_.begin());
 }
 
 int ExpertStore::evict_below(std::size_t front_bytes, cudaStream_t stream) {
-  if (!dev_region_) return 0;
-  const int first = std::min(first_usable(front_bytes), pools_[0].slots);
+  if (!shared_) return 0;
+  const int first = std::min(first_usable(front_bytes), slots());
   int n = 0;
   for (int s = 0; s < first; ++s) {
-    const int o = owners_[0][s];
+    const int o = owners_[std::size_t(s)];
     if (o >= 0) set_slot(o / EXPERTS, o % EXPERTS, -1, stream), ++n;
   }
   return n;
@@ -376,30 +445,19 @@ const float* ExpertStore::pinned_factors_device(int l) {
 
 void ExpertStore::upload(int l, int e, int slot, cudaStream_t stream, bool factors) const {
   const HostLayerExperts& h = host_[l];
-  const float* fac = const_cast<ExpertStore*>(this)->pinned_factors(l, e);
-  const ExpertPool& P = pools_[int(h.fmt)];
   const ExpertBytes eb = expert_bytes(h.fmt);
-  if (P.stride) {  // shared region: one record per slot
-    char* d = P.base + std::size_t(slot) * std::size_t(P.stride);
-    CUDA_CHECK(cudaMemcpyAsync(d, h.expert_w13(e), eb.w13, cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d + P.off13s, h.expert_w13s(e), eb.w13s, cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d + P.off2, h.expert_w2(e), eb.w2, cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d + P.off2s, h.expert_w2s(e), eb.w2s, cudaMemcpyHostToDevice, stream));
-    if (factors) {
-      CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(P.f13.p) + slot, fac, 4, cudaMemcpyHostToDevice, stream));
-      CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(P.f2.p) + slot, fac + 1, 4, cudaMemcpyHostToDevice, stream));
-    }
-    return;
+  if (eb.total() > slot_size_[std::size_t(slot)])
+    throw std::logic_error("experts: slot too small for layer " + std::to_string(l));
+  char* d = slot_addr(slot);
+  CUDA_CHECK(cudaMemcpyAsync(d, h.expert_w13(e), eb.w13, cudaMemcpyHostToDevice, stream));
+  if (eb.w13s) CUDA_CHECK(cudaMemcpyAsync(d + eb.off13s(), h.expert_w13s(e), eb.w13s, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(d + eb.off2(), h.expert_w2(e), eb.w2, cudaMemcpyHostToDevice, stream));
+  if (eb.w2s) CUDA_CHECK(cudaMemcpyAsync(d + eb.off2s(), h.expert_w2s(e), eb.w2s, cudaMemcpyHostToDevice, stream));
+  if (factors && h.fmt == ExpertFormat::NVFP4) {
+    const float* fac = const_cast<ExpertStore*>(this)->pinned_factors(l, e);
+    CUDA_CHECK(cudaMemcpyAsync(f13() + slot, fac, 4, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(f2() + slot, fac + 1, 4, cudaMemcpyHostToDevice, stream));
   }
-  auto cp = [&](const DeviceBuffer& dst, std::size_t sz, const std::byte* src) {
-    CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(dst.p) + std::size_t(slot) * sz, src, sz, cudaMemcpyHostToDevice, stream));
-  };
-  cp(P.w13, eb.w13, h.expert_w13(e));
-  cp(P.w13s, eb.w13s, h.expert_w13s(e));
-  cp(P.w2, eb.w2, h.expert_w2(e));
-  cp(P.w2s, eb.w2s, h.expert_w2s(e));
-  cp(P.f13, 4, reinterpret_cast<const std::byte*>(fac));
-  cp(P.f2, 4, reinterpret_cast<const std::byte*>(fac + 1));
 }
 
 ExpertStore::~ExpertStore() {
@@ -408,11 +466,10 @@ ExpertStore::~ExpertStore() {
 }
 
 void ExpertStore::set_slot(int l, int e, int slot, cudaStream_t stream) {
-  const int f = int(formats_[l]);
   const int old = host_map_[l][e];
-  if (old >= 0 && owners_[f][old] == l * EXPERTS + e) owners_[f][old] = -1;
+  if (old >= 0 && owners_[std::size_t(old)] == l * EXPERTS + e) owners_[std::size_t(old)] = -1;
   host_map_[l][e] = slot;
-  if (slot >= 0) owners_[f][slot] = l * EXPERTS + e;
+  if (slot >= 0) owners_[std::size_t(slot)] = l * EXPERTS + e;
   std::int32_t* src = ring_ + ring_pos_;
   ring_pos_ = (ring_pos_ + 1) & 4095;
   *src = slot;
@@ -433,9 +490,7 @@ int ExpertStore::resident_total() const {
 }
 
 std::size_t ExpertStore::device_bytes() const {
-  std::size_t b = slot_map_.bytes;
-  for (const ExpertPool& P : pools_) b += P.w13.bytes + P.w13s.bytes + P.w2.bytes + P.w2s.bytes + P.f13.bytes + P.f2.bytes;
-  return b;
+  return slot_map_.bytes + slot_ptr_.bytes + f13_.bytes + f2_.bytes + own_region_.bytes;
 }
 
 }  // namespace ingine::model

@@ -384,7 +384,8 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     // quill: resident experts straight from the pool, the others streamed into its staging slots in groups
     {
       const ExpertStore& es = *w.experts;
-      const ExpertPool& P = es.pool(layer.experts.fmt);
+      const ExpertFormat fmt = layer.experts.fmt;
+      const ExpertBytes eb = expert_bytes(fmt);
       CUDA_CHECK(cudaMemcpyAsync(hcounts_, counts_, EXPERTS * sizeof(int), cudaMemcpyDeviceToHost, s));
       CUDA_CHECK(cudaStreamSynchronize(s));
       std::vector<int> missing;
@@ -397,19 +398,21 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       }
       // staged experts in groups of half the staging slots, double-buffered: group k computes from half k % 2
       // while the copy stream fills the other half with group k + 1 (events order the halves' reuse)
-      const int G = std::max(P.staging / 2, 1);
+      const int G = std::max(es.staging() / 2, 1);
       const int K = int((missing.size() + G - 1) / G);
       if (1 + K > kMaxGroups) throw std::runtime_error("prefill: too many expert groups");
-      pk::MoeExperts me{layer.experts.fmt == ExpertFormat::NVFP4 ? 0 : 1, nullptr, P.stride, P.w13p(), P.w13sp(),
-                        static_cast<const float*>(P.f13.p), P.w2p(), P.w2sp(), static_cast<const float*>(P.f2.p)};
-      const float* stage_fac = layer.experts.fmt == ExpertFormat::NVFP4
-                                   ? const_cast<ExpertStore&>(es).pinned_factors_device(l) : nullptr;
+      pk::MoeExperts me;
+      me.fmt = int(fmt.w13), me.fmt2 = int(fmt.w2);
+      me.slot_ptr = es.slot_ptr();  // quill: slot records
+      me.off13s = (long long)eb.off13s(), me.off2 = (long long)eb.off2(), me.off2s = (long long)eb.off2s();
+      me.w13_factor = es.f13(), me.w2_factor = es.f2();
+      const float* stage_fac = fmt == ExpertFormat::NVFP4 ? const_cast<ExpertStore&>(es).pinned_factors_device(l) : nullptr;
       auto run_group = [&](int gi) {
         int* dm = dmaps_ + std::size_t(gi) * EXPERTS;
         CUDA_CHECK(cudaMemcpyAsync(dm, hmaps_ + std::size_t(gi) * EXPERTS, EXPERTS * sizeof(int), cudaMemcpyHostToDevice, s));
         me.slot_map = dm;
         if (gi > 0 && stage_fac)  // quill: the staged experts' factors (no per-expert 4-byte copies)
-          set_stage_factors(dm, P.resident_slots(), stage_fac, static_cast<float*>(P.f13.p), static_cast<float*>(P.f2.p), s);
+          set_stage_factors(dm, es.resident_slots(), stage_fac, es.f13(), es.f2(), s);
         pk::moe_gate_up(me, xm_, T, work, act_, s);
         pk::moe_down(me, act_, T, work, down_, s);
       };
@@ -420,10 +423,10 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
         std::fill(hm, hm + EXPERTS, -1);
         const std::size_t a0 = std::size_t(k) * G, b0 = std::min(missing.size(), a0 + G);
         for (std::size_t i = a0; i < b0; ++i) {
-          const int slot = P.resident_slots() + (k % 2) * G + int(i - a0);
+          const int slot = es.resident_slots() + (k % 2) * G + int(i - a0);
           hm[missing[i]] = slot;
           es.upload(l, missing[i], slot, up, stage_fac == nullptr);
-          staged_bytes_ += expert_bytes(layer.experts.fmt).total();
+          staged_bytes_ += eb.total();
         }
         CUDA_CHECK(cudaEventRecord(ev_up_[k], up));
       };

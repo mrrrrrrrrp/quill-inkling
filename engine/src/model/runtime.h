@@ -38,6 +38,8 @@ namespace ingine::model {
 
 // ---- loading (weights.load + FastDecoder._concat_projections/_stack_layer_params/_fp8_dense,
 // model.Ablation.load/none, model.State)
+// quill GSQ-RCO: every weight from a GGUF file (weights.cpp)
+Weights load_weights_gguf(const std::filesystem::path& gguf, bool dense_fp8, cudaStream_t stream);
 Weights load_weights(const std::filesystem::path& model_dir, bool dense_fp8, cudaStream_t stream,
                      bool mxfp8_as_nvfp4 = false);
 // One layer as weights.load_layer (+ the decoder's derived tensors), for kernel tests; owns its memory.
