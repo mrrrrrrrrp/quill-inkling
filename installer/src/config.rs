@@ -51,6 +51,8 @@ pub struct Server {
     /// remove the model's refusals (the abliteration file); false runs the original model
     pub abliterated: bool,
     pub extra_args: Vec<String>,
+    /// ISTA-DASLab's GSQ-RCO IQ3_S GGUF instead of the original weights: text only, no abliteration
+    pub gsq: bool,
 }
 
 impl Default for Server {
@@ -68,6 +70,7 @@ impl Default for Server {
             spec: true,
             abliterated: true,
             extra_args: Vec::new(),
+            gsq: false,
         }
     }
 }
@@ -150,6 +153,10 @@ impl Config {
 ";
         out += "# to have run with it on once, which downloads the file
 ";
+        out += "# true: the GSQ-RCO IQ3_S GGUF weights (smaller experts, faster; text only, no abliteration)
+";
+        out += &format!("gsq = {}
+", s.gsq);
         out += &format!("abliterated = {}
 ", s.abliterated);
         out += "# more ingine-serve flags, e.g. [\"--verify-widths\", \"2,4,8\"] (ingine-serve --help)\n";
@@ -172,7 +179,7 @@ impl Config {
 
     /// the id the server reports on its API
     pub fn model_id(&self) -> &'static str {
-        if self.server.abliterated { "inkling-2-mini-abliterated" } else { "inkling-2-mini" }
+        if self.server.abliterated && !self.server.gsq { "inkling-2-mini-abliterated" } else { "inkling-2-mini" }
     }
 
     pub fn url(&self) -> String {
@@ -192,7 +199,10 @@ impl Config {
             "--model-dir".into(),
             p(m.join("Inkling-2-Mini")),
         ];
-        if s.abliterated {
+        if s.gsq {
+            a.extend(["--gguf".into(), p(m.join(crate::release::GSQ_DIR).join(crate::release::GSQ_FILE))]);
+        }
+        if s.abliterated && !s.gsq {
             a.extend(["--ablation".into(), p(m.join("ablation-ingine").join("inkling-2-mini-abliterated.safetensors"))]);
         }
         if s.spec {
@@ -207,7 +217,7 @@ impl Config {
             "--cpu-threads".into(),
             s.cpu_threads.to_string(),
         ]);
-        match s.vision {
+        match if s.gsq { Vision::Off } else { s.vision } {
             Vision::Off => a.push("--no-vision".into()),
             Vision::Cpu => a.extend([
                 "--vision-cpu".into(),

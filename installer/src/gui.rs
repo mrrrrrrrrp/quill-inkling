@@ -312,7 +312,7 @@ impl App {
                 RichText::new(format!(
                     "{} free · the models need about {}{}",
                     self.free.map(fmt_bytes).unwrap_or_else(|| "?".into()),
-                    fmt_bytes(release::MODELS_BYTES),
+                    fmt_bytes(release::models_bytes(self.cfg.server.gsq)),
                     if self.existing { " (files already there are kept)" } else { "" }
                 ))
                 .weak(),
@@ -329,16 +329,23 @@ impl App {
                     }
                 });
                 ui.end_row();
+                ui.label("Weights");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.cfg.server.gsq, false, "Original");
+                    ui.selectable_value(&mut self.cfg.server.gsq, true, "GSQ-RCO IQ3_S (faster, text only)");
+                });
+                ui.end_row();
+                let gsq = self.cfg.server.gsq;
                 ui.label("Images");
-                egui::ComboBox::from_id_salt("vision").selected_text(self.cfg.server.vision.label()).show_ui(ui, |ui| {
+                ui.add_enabled_ui(!gsq, |ui| egui::ComboBox::from_id_salt("vision").selected_text(self.cfg.server.vision.label()).show_ui(ui, |ui| {
                     for v in [Vision::Cpu, Vision::Gpu, Vision::Off] {
                         ui.selectable_value(&mut self.cfg.server.vision, v, v.label());
                     }
-                });
+                }));
                 ui.end_row();
                 ui.label("Refusals");
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.cfg.server.abliterated, "Remove refusals (abliteration)");
+                    ui.add_enabled(!gsq, egui::Checkbox::new(&mut self.cfg.server.abliterated, "Remove refusals (abliteration)"));
                     ui.label(RichText::new("can worsen overall model performance").color(support_color(Support::Experimental)));
                 });
                 ui.end_row();
@@ -481,7 +488,7 @@ impl App {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("Uninstall").strong());
             ui.label(format!("Removes Inkling from {}: the engine, the chat page, the settings, the shortcuts and the Apps & features entry. Other files in the folder are left alone.", self.dir));
-            ui.checkbox(&mut self.keep_models, format!("Keep the downloaded models (about {}) for a later install", fmt_bytes(release::MODELS_BYTES)));
+            ui.checkbox(&mut self.keep_models, format!("Keep the downloaded models (about {}) for a later install", fmt_bytes(release::models_bytes(self.cfg.server.gsq))));
         });
     }
 

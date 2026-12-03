@@ -95,9 +95,9 @@ fn check_id(c: &Check) -> String {
 }
 
 /// Total bytes the models need, and how many of them are still to download (for the UI).
-pub fn plan_bytes(http: &Http, models_dir: &Path, abliterated: bool) -> Result<(u64, u64)> {
+pub fn plan_bytes(http: &Http, models_dir: &Path, abliterated: bool, gsq: bool) -> Result<(u64, u64)> {
     let (mut total, mut missing) = (0, 0);
-    for m in release::models(abliterated) {
+    for m in release::models(abliterated, gsq) {
         let rev = release::pinned_revision(m.repo).context("model not pinned")?;
         for f in list_files(http, m, rev)? {
             total += f.size;
@@ -202,7 +202,7 @@ mod tests {
             }
         }
         let http = Http::new();
-        let m = &release::MODELS[1];
+        let m = &release::MODELS[2];
         let rev = release::pinned_revision(m.repo).unwrap();
         let f = list_files(&http, m, rev).unwrap().into_iter().find(|f| f.path == "model.safetensors").unwrap();
         let dir = std::env::temp_dir().join(format!("inkling-dl-{}", std::process::id()));
@@ -233,7 +233,7 @@ mod tests {
             }
         }
         let http = Http::new();
-        let m = &release::MODELS[1];
+        let m = &release::MODELS[2];
         let rev = release::pinned_revision(m.repo).unwrap();
         let f = list_files(&http, m, rev).unwrap().into_iter().find(|f| f.path == "model.safetensors").unwrap();
         let dir = std::env::temp_dir().join(format!("inkling-speed-{}", std::process::id()));

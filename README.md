@@ -16,6 +16,13 @@ on the CPU. It serves an **OpenAI-compatible API** and a **chat page** in your b
 A Windows installer, written in Rust, checks your hardware, picks the settings, downloads and verifies everything,
 and sets up a Start-menu launcher.
 
+## GSQ-RCO weights (new)
+
+The installer can use ISTA-DASLab's [GSQ-RCO IQ3_S GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)
+instead of the original weights (installer: Weights, or `--weights gsq`; server: `--gguf <file>`). Experts are smaller,
+so more fit in VRAM: 141.5 tok/s vs about 120 tok/s on the author's replay (RTX 4070 SUPER). Text only, without
+abliteration. Quality figures are the model authors'; quill has not measured KLD for these weights.
+
 ## With or without abliteration
 
 | Installer | Model | API model id |

@@ -98,6 +98,9 @@ struct InstallArgs {
     /// remove refusals: on or off (default: on; off for Inkling-Setup-Original.exe)
     #[arg(long, value_parser = ["on", "off"])]
     abliteration: Option<String>,
+    /// model weights: original, or gsq (GSQ-RCO IQ3_S GGUF: faster, text only, no abliteration)
+    #[arg(long, value_parser = ["original", "gsq"])]
+    weights: Option<String>,
     /// server environment variable KEY=VALUE (repeatable), e.g. QUILL_ASSIST=0.2
     #[arg(long = "env", value_name = "KEY=VALUE")]
     env: Vec<String>,
@@ -293,6 +296,9 @@ fn install_cli(a: InstallArgs) -> anyhow::Result<()> {
     }
     if let Some(v) = &a.abliteration {
         s.abliterated = v == "on";
+    }
+    if let Some(v) = &a.weights {
+        s.gsq = v == "gsq";
     }
     for kv in &a.env {
         let (k, v) = kv.split_once('=').ok_or_else(|| anyhow::anyhow!("--env expects KEY=VALUE, got {kv}"))?;

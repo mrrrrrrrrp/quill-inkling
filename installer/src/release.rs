@@ -47,13 +47,38 @@ pub struct ModelRepo {
 
 pub const ABLATION_DIR: &str = "ablation-ingine";
 
-/// The repositories an install needs; the abliteration only when it is switched on.
-pub fn models(abliterated: bool) -> impl Iterator<Item = &'static ModelRepo> {
-    MODELS.iter().filter(move |m| abliterated || m.dir != ABLATION_DIR)
+pub const GSQ_DIR: &str = "Inkling-2-Mini-GSQ-RCO";
+pub const GSQ_FILE: &str = "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf";
+
+/// With the GSQ-RCO weights the original repository only provides the tokenizer, chat template and settings.
+pub const TOKENIZER_ONLY: ModelRepo = ModelRepo {
+    repo: "thinkingmachines/Inkling-2-Mini",
+    dir: "Inkling-2-Mini",
+    include: &[
+        "tiktoken/",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "chat_template.jinja",
+        "config.json",
+        "generation_config.json",
+        "processor_config.json",
+        "README.md",
+    ],
+};
+
+/// The repositories an install needs: the abliteration only when it is switched on; with `gsq` the GGUF instead of
+/// the original weights (no abliteration).
+pub fn models(abliterated: bool, gsq: bool) -> impl Iterator<Item = &'static ModelRepo> {
+    MODELS
+        .iter()
+        .filter(move |m| if gsq { m.dir != ABLATION_DIR } else { m.dir != GSQ_DIR && (abliterated || m.dir != ABLATION_DIR) })
+        .map(move |m| if gsq && m.dir == TOKENIZER_ONLY.dir { &TOKENIZER_ONLY } else { m })
 }
 
 pub const MODELS: &[ModelRepo] = &[
     ModelRepo { repo: "thinkingmachines/Inkling-2-Mini", dir: "Inkling-2-Mini", include: &[] },
+    ModelRepo { repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF", dir: GSQ_DIR, include: &[GSQ_FILE, "README.md"] },
     ModelRepo { repo: "incoai/Inkling-2-Mini-DFlash2", dir: "Inkling-2-Mini-DFlash2", include: &[] },
     ModelRepo {
         repo: "satellitedown/Inkling-2-Mini-abliterated-ingine",
@@ -74,6 +99,11 @@ pub fn pinned_revision(repo: &str) -> Option<&'static str> {
 
 /// Approximate download size of the models (for the disk-space check and the UI).
 pub const MODELS_BYTES: u64 = 21_200_000_000;
+pub const GSQ_MODELS_BYTES: u64 = 12_450_000_000;
+
+pub fn models_bytes(gsq: bool) -> u64 {
+    if gsq { GSQ_MODELS_BYTES } else { MODELS_BYTES }
+}
 
 pub const CHAT_HTML: &str = include_str!("../../app/chat.html");
 
