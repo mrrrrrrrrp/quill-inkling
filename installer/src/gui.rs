@@ -383,7 +383,7 @@ impl App {
             ui.vertical(|ui| {
                 let prebuilt_ok = self.assessment.prebuilt;
                 ui.add_enabled_ui(prebuilt_ok, |ui| {
-                    ui.radio_value(&mut self.from_source, false, "Prebuilt (RTX 40 and RTX 50)");
+                    ui.radio_value(&mut self.from_source, false, "Prebuilt (RTX 30 experimental, 40, 50)");
                 });
                 if ui.radio_value(&mut self.from_source, true, "Build from source (Visual Studio 2022 + CUDA 13)").clicked() {
                     self.toolchain = Toolchain::detect();

@@ -1,4 +1,4 @@
-# Builds a release on a version tag (v0.1.0 = installer/Cargo.toml's version): the engine for RTX 40 + RTX 50, the
+# Builds a release on a version tag (v0.1.0 = installer/Cargo.toml's version): the engine for RTX 30 + 40 + 50, the
 # installer with this repository's name baked in, then dist\ (Inkling-Setup.exe, engine zip, SHA256SUMS.txt)
 # attached to the GitHub release. Run it by hand (workflow_dispatch) to get dist\ as an artifact without releasing.
 name: release
@@ -32,10 +32,10 @@ jobs:
           "CUDA_PATH=$env:RUNNER_TEMP\cuda" >> $env:GITHUB_ENV
           "CUDACXX=$env:RUNNER_TEMP\cuda\bin\nvcc.exe" >> $env:GITHUB_ENV
 
-      - name: Engine (sm_89 + sm_120a)
+      - name: Engine (sm_86 + sm_89 + sm_120a)
         shell: pwsh
         run: |
-          $env:QUILL_CUDA_ARCH = "89;120a"
+          $env:QUILL_CUDA_ARCH = "86;89;120a"
           cmd /c engine\build.cmd '""' build-release
           if ($LASTEXITCODE -ne 0) { exit 1 }
 

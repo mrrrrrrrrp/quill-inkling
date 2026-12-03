@@ -24,7 +24,7 @@ pub enum EngineSource {
 impl EngineSource {
     pub fn describe(&self) -> String {
         match self {
-            EngineSource::Prebuilt { .. } => "prebuilt sm_89 + sm_120a".into(),
+            EngineSource::Prebuilt { .. } => "prebuilt sm_86 + sm_89 + sm_120a".into(),
             EngineSource::Source { arch, .. } => format!("built from source for {arch}"),
         }
     }

@@ -185,8 +185,8 @@ Install and you're done. Nothing to tune.
 ### RTX 30 (compute 8.6): build from source
 Supported in the source since v0.2.0 (PR #1 by @BonnyMT): `src/kernels/common/fp8_compat.cuh` decodes E4M3 in
 software below compute 8.9. Build with `engineuild.cmd 86` (Windows, untested) or CMake with
-`-DCMAKE_CUDA_ARCHITECTURES=86` on Linux. The prebuilt engine has no sm_86 code and the installer still reports
-RTX 30 as unsupported. The contributor measured on an RTX 3060 12 GB, Linux, original weights: KLD 0.0069, 71-85
+`-DCMAKE_CUDA_ARCHITECTURES=86` on Linux. Since v0.2.1 the prebuilt engine includes sm_86 and the installer offers RTX 30 as
+**experimental**: it compiles, but has not been run on an RTX 30 under Windows. The contributor measured on an RTX 3060 12 GB, Linux, original weights: KLD 0.0069, 71-85
 tok/s. Not tested: other RTX 30 cards, and the GSQ-RCO weights on any RTX 30.
 
 ### RTX 20 or older: not supported

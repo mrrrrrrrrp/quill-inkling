@@ -6,7 +6,7 @@ rem
 rem   arch       CUDA architectures, quoted when it holds a semicolon. Default 89.
 rem                89         RTX 40 (Ada)            - the tuned, confirmed target
 rem                120a       RTX 50 (Blackwell)
-rem                "89;120a"  both (what the release binary is built with)
+rem                "86;89;120a"  all (what the release binary is built with)
 rem   build-dir  Default: build
 rem
 rem The arch can also come from the QUILL_CUDA_ARCH environment variable (no quoting needed), e.g. from PowerShell:

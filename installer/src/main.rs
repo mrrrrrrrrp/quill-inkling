@@ -27,8 +27,8 @@ use engine::EngineSource;
 #[command(
     name = "Inkling",
     version,
-    about = "Installer and launcher for Inkling 2 Mini on the quill engine (Windows + NVIDIA RTX 40/50).",
-    long_about = "Installer and launcher for Inkling 2 Mini on the quill engine (Windows + NVIDIA RTX 40/50).\n\n\
+    about = "Installer and launcher for Inkling 2 Mini on the quill engine (Windows + NVIDIA RTX 30 (experimental)/40/50).",
+    long_about = "Installer and launcher for Inkling 2 Mini on the quill engine (Windows + NVIDIA RTX 30 (experimental)/40/50).\n\n\
                   Without a subcommand: starts the chat when inkling.toml is next to this program, else opens the installer."
 )]
 struct Cli {
@@ -244,7 +244,7 @@ fn detect(json: bool) -> anyhow::Result<()> {
     println!(
         "Engine    {}",
         if a.prebuilt {
-            "prebuilt (sm_89 + sm_120a)".to_string()
+            "prebuilt (sm_86 + sm_89 + sm_120a)".to_string()
         } else {
             format!("build from source for {}", a.cuda_arch.clone().unwrap_or("?".into()))
         }

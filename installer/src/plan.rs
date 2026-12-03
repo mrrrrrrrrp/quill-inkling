@@ -108,7 +108,7 @@ pub fn assess(hw: &Hardware) -> Assessment {
 
     let Some(g) = gpu.clone() else {
         notes.push(format!(
-            "No NVIDIA GPU found{}. quill needs an NVIDIA RTX 40 or 50 series card.",
+            "No NVIDIA GPU found{}. quill needs an NVIDIA RTX 30, 40 or 50 series card.",
             hw.gpu_error.as_ref().map(|e| format!(" ({e})")).unwrap_or_default()
         ));
         return Assessment {
@@ -135,6 +135,13 @@ pub fn assess(hw: &Hardware) -> Assessment {
     // GPU generation
     match g.cc {
         (8, 9) => {}
+        (8, 6) => {
+            lower(Support::Experimental);
+            notes.push(
+                "RTX 30 (Ampere): experimental. The prebuilt engine includes sm_86 code, but it has not been run on                  an RTX 30 under Windows. A contributor measured 71-85 tok/s on an RTX 3060 12 GB under Linux with                  the original weights."
+                    .into(),
+            );
+        }
         (12, 0) => {
             lower(Support::Expected);
             notes.push(
@@ -153,8 +160,7 @@ pub fn assess(hw: &Hardware) -> Assessment {
         cc => {
             lower(Support::Unsupported);
             notes.push(format!(
-                "{} is compute {}.{}: the kernels need compute 8.9+ (RTX 40 or newer) for FP8 conversions. \
-                 Porting notes are in AGENTS.md.",
+                "{} is compute {}.{}: the engine needs compute 8.6 (RTX 30) or newer. AGENTS.md has notes.",
                 g.name, cc.0, cc.1
             ));
         }
@@ -321,10 +327,10 @@ mod tests {
     }
 
     #[test]
-    fn rtx30_is_unsupported() {
+    fn rtx30_is_experimental_and_prebuilt() {
         let a = assess(&hw("NVIDIA GeForce RTX 3090", 24576, (8, 6), 63.8, 8));
-        assert_eq!(a.support, Support::Unsupported);
-        assert!(!a.prebuilt);
+        assert_eq!(a.support, Support::Experimental);
+        assert!(a.prebuilt);
     }
 
     #[test]

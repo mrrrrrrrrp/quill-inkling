@@ -1,7 +1,7 @@
 # Packages a release into dist\: Inkling-Setup.exe, Inkling-Setup-Original.exe, inkling-cli.exe, the engine zip,
 # SHA256SUMS.txt. Attach them all to a GitHub
 # release tagged v<version> (installer\Cargo.toml). Build first:
-#   $env:QUILL_CUDA_ARCH = "89;120a"; engine\build.cmd "" build-release
+#   $env:QUILL_CUDA_ARCH = "86;89;120a"; engine\build.cmd "" build-release
 #   $env:INKLING_REPO = "<owner>/<repo>"; cargo build --release --manifest-path installer\Cargo.toml
 param(
   [string]$EngineBuild = "engine\build-release",
@@ -10,19 +10,19 @@ param(
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
 $ver = (Select-String -Path installer\Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-$asset = "quill-engine-win64-cuda13-sm89-sm120a.zip"
+$asset = "quill-engine-win64-cuda13-sm86-sm89-sm120a.zip"
 
 # the installer must know its repository, or it cannot find the engine zip
 $info = & $Installer detect --json | Out-String | ConvertFrom-Json
 if ($info.version -ne $ver) { throw "installer reports version $($info.version), Cargo.toml says ${ver}: rebuild it" }
 if ($info.repo -like "OWNER/*") { throw "the installer was built without INKLING_REPO; set it to <owner>/<repo> and rebuild" }
 
-# the engine must hold code for both RTX 40 (sm_89) and RTX 50 (sm_120a)
+# the engine must hold code for RTX 30 (sm_86), RTX 40 (sm_89) and RTX 50 (sm_120a)
 $serve = Join-Path $EngineBuild "apps\serve\ingine-serve.exe"
 $cuobjdump = @("$env:CUDA_PATH\bin\cuobjdump.exe", "cuobjdump") | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue } | Select-Object -First 1
 if ($cuobjdump) {
   $elf = & $cuobjdump --list-elf $serve | Out-String
-  foreach ($sm in "sm_89", "sm_120a") { if ($elf -notmatch $sm) { throw "$serve has no $sm code: build with QUILL_CUDA_ARCH=89;120a" } }
+  foreach ($sm in "sm_86", "sm_89", "sm_120a") { if ($elf -notmatch $sm) { throw "$serve has no $sm code: build with QUILL_CUDA_ARCH=86;89;120a" } }
 } else { Write-Warning "cuobjdump not found: architectures not checked" }
 
 $dist = "dist"

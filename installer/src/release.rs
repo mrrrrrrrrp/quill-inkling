@@ -13,9 +13,9 @@ pub fn repo_known() -> bool {
     !REPO.starts_with("OWNER/")
 }
 
-/// Prebuilt engine: ingine-serve, ingine-bench, quill-kld for sm_89 (RTX 40) and sm_120a (RTX 50).
-pub const ENGINE_ASSET: &str = "quill-engine-win64-cuda13-sm89-sm120a.zip";
-pub const ENGINE_ARCHS: &[(u32, u32)] = &[(8, 9), (12, 0)];
+/// Prebuilt engine: ingine-serve, ingine-bench, quill-kld for sm_86 (RTX 30), sm_89 (RTX 40) and sm_120a (RTX 50).
+pub const ENGINE_ASSET: &str = "quill-engine-win64-cuda13-sm86-sm89-sm120a.zip";
+pub const ENGINE_ARCHS: &[(u32, u32)] = &[(8, 6), (8, 9), (12, 0)];
 
 pub fn engine_url() -> String {
     format!("https://github.com/{REPO}/releases/download/v{VERSION}/{ENGINE_ASSET}")

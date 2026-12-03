@@ -18,6 +18,8 @@ on the CPU. It serves an **OpenAI-compatible API** and a **chat page** in your b
 A Windows installer, written in Rust, checks your hardware, picks the settings, downloads and verifies everything,
 and sets up a Start-menu launcher.
 
+**RTX 30 (experimental, v0.2.1):** the installer now accepts RTX 30 cards. This is untested on Windows; reports are welcome.
+
 ## GSQ-RCO weights (new in v0.2.0)
 
 The installer's **Weights** choice can use ISTA-DASLab's
@@ -123,7 +125,7 @@ your machine.
 | RTX 50 (Blackwell) | Should work | The prebuilt engine includes `sm_120a` code. Not confirmed on an RTX 50 yet. |
 | 8 GB RTX 40/50 | Experimental | 262k context, few experts on the GPU, much slower |
 | 24 GB RAM | Experimental | ~14 GB is pinned for the experts, so loading may fail |
-| RTX 30 | Build from source | Not in the installer or the prebuilt engine. Build with `engine/build.cmd 86` or on Linux (contributed by @BonnyMT, who measured 71-85 tok/s on an RTX 3060 12 GB with the original weights) |
+| RTX 30 | **Experimental** | In the installer and prebuilt engine since v0.2.1, not yet run on an RTX 30 under Windows. Port by @BonnyMT, who measured 71-85 tok/s on an RTX 3060 12 GB under Linux with the original weights |
 | 16 GB RAM, RTX 20 or older, no AVX2 | Not supported as is | The engine needs changes; AGENTS.md describes them |
 
 Every setting is in `inkling.toml` in the install folder, with a comment on each line. Edit it and restart Inkling.
@@ -235,7 +237,7 @@ runs in FP32 on the CPU cores.
 ### Building a release
 
 ```powershell
-$env:QUILL_CUDA_ARCH = "89;120a"; engine\build.cmd "" build-release   # one engine binary for RTX 40 and RTX 50
+$env:QUILL_CUDA_ARCH = "86;89;120a"; engine\build.cmd "" build-release   # one engine binary for RTX 30, 40 and 50
 $env:INKLING_REPO = "<owner>/<repo>"; cargo build --release --manifest-path installer\Cargo.toml
 .\tools\package-release.ps1          # dist\: Inkling-Setup.exe, Inkling-Setup-Original.exe, inkling-cli.exe, engine zip, SHA256SUMS.txt
 ```
