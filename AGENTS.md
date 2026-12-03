@@ -225,6 +225,99 @@ tok/s. Not tested: other RTX 30 cards, and the GSQ-RCO weights on any RTX 30.
 - **Running it:** start `ingine-serve` with the arguments from `inkling-cli command` (or `server_args` in
   `installer/src/config.rs`). Set `QUILL_PASSES=3`.
 
+### Linux with two GPUs (e.g. 2× RTX 4070 12 GB): one server per card
+
+**Status: untested.** This is written from the source code. Nobody has run quill on two GPUs, and the GSQ-RCO code
+has not been built on Linux. Tell the user that, check each step, and report what differs.
+
+One server uses one GPU. The second card does not speed up the first: there is no tensor parallelism, layer split or
+expert offload to another GPU. What two cards give you is two independent servers.
+
+**1. Check the machine.**
+```bash
+nvidia-smi --query-gpu=index,name,memory.total,memory.used,driver_version,pci.bus_id --format=csv
+free -g; nproc; lscpu | grep -E "Model name|Thread|Core"; grep -o -m1 avx2 /proc/cpuinfo; df -h .
+nvcc --version; cmake --version; gcc --version
+```
+Needs: driver R580+, CUDA 13 toolkit, CMake 3.28+, Ninja, a C++20 GCC, AVX2.
+
+**RAM decides whether two servers fit.** Each process pins its own copy of the experts; they are not shared.
+
+| Weights | Pinned per server (experts + embedding) | Two servers |
+|---|---|---|
+| GSQ-RCO IQ3_S | about 10-11 GB | 32 GB is tight but plausible; close other programs |
+| Original | about 14 GB | needs 48 GB or more; do not try on 32 GB |
+
+These are estimates from single-server logs. With too little RAM, run one server.
+
+**2. Build** (RTX 40 = `89`, RTX 30 = `86`, RTX 50 = `120a`):
+```bash
+git clone https://github.com/mrrrrrrrrp/quill-inkling && cd quill-inkling
+cmake -S engine -B engine/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89
+# if nvcc is not found: add -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
+cmake --build engine/build -j "$(nproc)"
+```
+The binaries are `engine/build/apps/serve/ingine-serve`, `apps/bench/ingine-bench` and, for GGUF checks,
+`apps/gguf/quill-gguf`. If the build fails, fix the compile error (likely GCC strictness in code only built with
+MSVC) without changing kernel math, and offer the user a pull request.
+
+**3. Download the models** at the revisions in `models/PINS.txt` (one copy serves both servers):
+```bash
+pip install -U huggingface_hub
+rev() { grep "^$1 " models/PINS.txt | awk '{print $2}' | tr -d ''; }
+R=thinkingmachines/Inkling-2-Mini
+hf download $R --revision "$(rev $R)" --local-dir models/Inkling-2-Mini   --include "tiktoken/*" "*.json" "chat_template.jinja"      # tokenizer only, for GSQ-RCO
+  # original weights instead: drop --include
+R=incoai/Inkling-2-Mini-DFlash2
+hf download $R --revision "$(rev $R)" --local-dir models/Inkling-2-Mini-DFlash2
+R=ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF
+hf download $R Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf --revision "$(rev $R)" --local-dir models/Inkling-2-Mini-GSQ-RCO
+```
+
+**4. Check the kernels on each card** before serving (GSQ-RCO):
+```bash
+G=models/Inkling-2-Mini-GSQ-RCO/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf
+engine/build/apps/gguf/quill-gguf check-host $G
+for i in 0 1; do for c in check-gpu check-cpu; do CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$i engine/build/apps/gguf/quill-gguf $c $G | tail -1; done; done
+```
+All must pass. Stop and report if not.
+
+**5. Get one server working first.** Save as `serve.sh` in the repository root:
+```bash
+#!/usr/bin/env bash
+# usage: ./serve.sh <gpu index> <port> <cpu list>     e.g. ./serve.sh 0 8003 0-3,8-11
+set -euo pipefail
+cd "$(dirname "$0")"
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$1" QUILL_PASSES=3
+M=models
+exec taskset -c "$3" engine/build/apps/serve/ingine-serve --engine   --model-dir $M/Inkling-2-Mini   --gguf $M/Inkling-2-Mini-GSQ-RCO/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf   --spec --draft-dir $M/Inkling-2-Mini-DFlash2   --max-ctx 262144 --dense-fp8 --no-vision   --vram-cap-gib 11.3 --cpu-threads 3   --ui app/chat.html --host 127.0.0.1 --port "$2"
+```
+For the original weights remove `--gguf` and `--no-vision`, and add `--vision-cpu` for images.
+
+- `--vram-cap-gib` is per card and counts every process on it: card size minus about 0.7 GB. A headless card may take
+  a little more; raise it in 0.1 steps and watch for allocation errors.
+- `--max-ctx 262144` is a cautious start. A larger value costs nothing until a chat fills it, if it loads.
+- In the log, check the VRAM lines, the resident expert count, and that experts are `pinned`, not `NOT pinned`.
+- `curl http://127.0.0.1:8003/health`, then one chat request to `/v1/chat/completions`.
+
+**6. Start the second server.** Give each its own port and its own physical cores, including their hyper-threads
+(read the pairs from `lscpu -e`; on many 8-core CPUs CPU n and n+8 are siblings):
+```bash
+./serve.sh 0 8003 0-3,8-11 > gpu0.log 2>&1 &
+./serve.sh 1 8004 4-7,12-15 > gpu1.log 2>&1 &
+```
+`--cpu-threads` = physical cores per server minus 1. Without `taskset` both CPU tiers compete for the same cores
+(Linux has no built-in thread pinning here). Two servers also share memory bandwidth, which limits the CPU tier, so
+expect each to be slower while both are busy.
+
+**7. Measure** each server alone, then both at once (section 6; temperature 1, replay sets in `bench/`). Record tok/s,
+resident experts, RAM use and `nvidia-smi` memory. Try `--cpu-threads` 3 against 2 and 4. Watch `free -g` and make sure
+nothing swaps.
+
+**8. Use them.** The two servers are separate: separate chats and prompt caches, and nothing balances between them. Send
+one conversation to the same port so its cache is reused. Add services (systemd) only after step 7 is stable. Keep
+`--host 127.0.0.1` unless the user asks otherwise: the API has no authentication.
+
 ---
 
 ## 4. Configure: `inkling.toml`
